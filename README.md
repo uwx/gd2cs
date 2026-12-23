@@ -1,0 +1,104 @@
+# gd2cs
+
+gd2cs converts Godot 4 projects from GDScript to C#. It writes the converted project to a new folder and leaves your original unchanged.
+
+Godot 3 projects are not supported.
+
+## Requirements
+
+- Rust 1.90 or later, to build gd2cs
+- Godot 4.7.2, .NET edition, to open the converted project
+- .NET SDK 8.0 or later, to build the converted project
+
+Converted projects use `Godot.NET.Sdk` 4.7.2 and target .NET 8.
+
+## Install
+
+From the gd2cs source folder, run:
+
+```sh
+cargo install --path .
+```
+
+## Convert a project
+
+Pass the folder that contains `project.godot` and an output folder outside it:
+
+```sh
+gd2cs convert path/to/my-game -o path/to/my-game-cs --infer-types
+```
+
+Then build the result:
+
+```sh
+cd path/to/my-game-cs
+dotnet build
+```
+
+Open the output folder in the .NET edition of Godot and test the game. Read any warnings and errors from the conversion first. They are also saved to `gd2cs-report.json` in the output folder.
+
+gd2cs does not copy `.godot`, `.git`, or folders that contain a `.gdignore` file.
+
+You can also convert one script:
+
+```sh
+gd2cs convert player.gd -o converted
+```
+
+gd2cs cannot see your scenes in this mode, so it keeps the names of members that do not start with an underscore.
+
+## Options
+
+| Option | Effect |
+| --- | --- |
+| `--infer-types` | Work out the types of untyped code |
+| `--lower` | Use C# collections where possible |
+| `--rename-referenced` | Also rename members used by scenes and resources |
+| `--force` | Write into a folder that is not empty |
+
+### Types
+
+Use `--infer-types` for most projects. Without it, much of the untyped code becomes `Variant` values and calls to helper functions, which is harder to read.
+
+gd2cs infers types from how your whole project uses each value, including function calls, signals, and nodes in your scenes.
+
+### Collections
+
+`--lower` replaces some Godot arrays and dictionaries with C# arrays, lists, dictionaries, or small generated types. It also turns on `--infer-types`.
+
+A collection stays a Godot collection if it may reach the engine or code that gd2cs cannot follow. A warning explains why.
+
+### Names
+
+gd2cs renames members to C# style, such as `move_speed` to `MoveSpeed`. It keeps names that scenes, resources, strings, or untyped code refer to.
+
+With `--rename-referenced`, it also renames members used by scenes and resources, and updates those files in the output. Names used by animation tracks or looked up while the game runs stay unchanged.
+
+### Overwriting files
+
+`--force` overwrites files with the same names in the output folder. It does not delete other files.
+
+## Warnings and errors
+
+| Code | Meaning |
+| --- | --- |
+| `GD2CS001` | A script could not be parsed |
+| `GD2CS002` | A language feature has no translation |
+| `GD2CS003` | A name or method has no translation |
+| `GD2CS004` | A function signature was changed to work in C# |
+| `GD2CS005` | A collection stayed a Godot collection |
+| `GD2CS006` | A member kept its GDScript name |
+
+Codes 001 to 003 are errors. The others are warnings.
+
+A script with a parse error is copied without changes. For codes 002 and 003, gd2cs usually adds an `#error` line to the C# file so the build fails where you need to make a manual change.
+
+The command exits with status 0 on success, 1 if the conversion has errors, and 2 if it cannot run or cannot read or write files. With status 1, gd2cs still writes the output.
+
+## Limitations
+
+- Some built-in methods are run through GDScript because C# has no equivalent. They behave the same but are slower, so avoid them in code that runs every frame. They appear as `Rt.Gd` calls in the C# output.
+- `Callable.create` works with objects only.
+- Testing covers small sample projects and Godot's Dodge the Creeps demo. A successful build does not guarantee that a larger game behaves as it did before, so test it thoroughly.
+
+Keep your project under version control or keep a backup while you move to the C# version.

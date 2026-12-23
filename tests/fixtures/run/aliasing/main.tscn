@@ -1,0 +1,13 @@
+[gd_scene load_steps=3 format=3]
+
+[ext_resource type="Script" path="res://main.gd" id="1"]
+[ext_resource type="Script" path="res://actor.gd" id="2"]
+
+[node name="Main" type="Node"]
+script = ExtResource("1")
+start_value = 7
+
+[node name="Actor" type="Node2D" parent="."]
+script = ExtResource("2")
+
+[connection signal="moved" from="Actor" to="." method="_on_actor_moved"]
