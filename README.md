@@ -54,6 +54,7 @@ gd2cs cannot see your scenes in this mode, so it keeps the names of members that
 | `--infer-types` | Work out the types of untyped code |
 | `--lower` | Use C# collections where possible |
 | `--rename-referenced` | Also rename members used by scenes and resources |
+| `--int32` | Write `int` as C# `int` instead of `long` |
 | `--force` | Write into a folder that is not empty |
 
 ### Types
@@ -61,6 +62,10 @@ gd2cs cannot see your scenes in this mode, so it keeps the names of members that
 Use `--infer-types` for most projects. Without it, much of the untyped code becomes `Variant` values and calls to helper functions, which is harder to read.
 
 gd2cs infers types from how your whole project uses each value, including function calls, signals, and nodes in your scenes.
+
+### Integers
+
+A GDScript `int` is 64-bit, so gd2cs writes it as C# `long`. Calls into the engine narrow it to `int` where Godot's C# API needs that. `--int32` writes `int` instead, which reads more naturally but truncates values beyond about 2.1 billion.
 
 ### Collections
 

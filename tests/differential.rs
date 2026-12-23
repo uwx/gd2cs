@@ -29,14 +29,22 @@ fn converted_projects_behave_like_the_originals() {
         }
         let expected = run(&godot, &source);
         assert!(!expected.is_empty(), "{} prints nothing", source.display());
-        for (tag, infer_types, lower, rename_referenced) in
-            [("plain", false, false, false), ("infer", true, false, false), ("lower", false, true, false), ("rename", false, true, true)]
-        {
+        for (tag, infer_types, lower, rename_referenced, int32) in [
+            ("plain", false, false, false, false),
+            ("infer", true, false, false, false),
+            ("lower", false, true, false, false),
+            ("rename", false, true, true, false),
+            ("int32", true, false, false, true),
+        ] {
+            // `int64` needs values that C# `int` cannot hold.
+            if int32 && source.ends_with("int64") {
+                continue;
+            }
             let name = format!("{}-{tag}", source.file_name().unwrap().to_string_lossy());
             let output = Path::new(env!("CARGO_TARGET_TMPDIR")).join("differential").join(name);
             let _ = std::fs::remove_dir_all(&output);
             let report =
-                convert(&Options { input: source.clone(), output: output.clone(), infer_types, lower, rename_referenced, force: false }).unwrap();
+                convert(&Options { input: source.clone(), output: output.clone(), infer_types, lower, rename_referenced,  int32, force: false }).unwrap();
             assert!(!report.has_errors(), "{:#?}", report.diagnostics);
             std::fs::write(
                 output.join("nuget.config"),

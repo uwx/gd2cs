@@ -14,7 +14,7 @@ public partial class In : Node
         GD.Print(Rt.Join(x));
     }
 
-    public async Task<int> Later(int v)
+    public async Task<long> Later(long v)
     {
         await ToSignal(this, In.SignalName.Done);
         return v;

@@ -31,12 +31,15 @@ enum Command {
         /// Overwrite files in a non-empty output directory
         #[arg(long)]
         force: bool,
+        /// Write GDScript int as C# int (32-bit) instead of long
+        #[arg(long)]
+        int32: bool,
     },
 }
 
 fn main() -> ExitCode {
-    let Command::Convert { input, output, infer_types, lower, rename_referenced, force } = Cli::parse().command;
-    let opts = Options { input, output, infer_types, lower, rename_referenced, force };
+    let Command::Convert { input, output, infer_types, lower, rename_referenced, force, int32 } = Cli::parse().command;
+    let opts = Options { input, output, infer_types, lower, rename_referenced, force, int32 };
     match convert(&opts) {
         Ok(report) => {
             for d in &report.diagnostics {

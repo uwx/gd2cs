@@ -23,6 +23,8 @@ pub struct Options {
     pub lower: bool,
     pub rename_referenced: bool,
     pub force: bool,
+    /// Write GDScript `int` as C# `int` instead of `long`.
+    pub int32: bool,
 }
 
 #[derive(Debug)]
@@ -65,6 +67,7 @@ fn check_output(opts: &Options) -> Result<()> {
 /// Converts a project or script. The input is never modified.
 pub fn convert(opts: &Options) -> Result<Report> {
     check_output(opts)?;
+    sema::types::set_int32(opts.int32);
     let infer = opts.infer_types || opts.lower;
     let mut diags = Diags::default();
     let mut project = project::load::load(&opts.input, infer, &mut diags)?;

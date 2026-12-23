@@ -227,6 +227,7 @@ impl Emitter<'_> {
             let line = match bin {
                 None => {
                     let v = match cs_type {
+                        Some("int") => self.value(value, &Ty::Int),
                         Some("float") => {
                             let v = self.value(value, &Ty::Float);
                             format!("(float){}", paren(v))
@@ -243,13 +244,16 @@ impl Emitter<'_> {
                 }
                 Some(bin) => {
                     let v = self.expr(value);
-                    let narrows = matches!(target_ty, Ty::Int | Ty::Long) && value.ty == Ty::Float;
+                    let narrows = matches!(target_ty, Ty::Int | Ty::Long) && value.ty == Ty::Float || target_ty == Ty::Int && value.ty == Ty::Long && !matches!(value.kind, ExprKind::Int(_));
                     if narrows {
                         let t = self.type_name(&target_ty);
                         format!("{lhs} = ({t})({lhs} {bin} {});", paren(v))
                     } else {
                         let float_operand = cs_type == Some("float") || (matches!(target_ty, Ty::Builtin(_)) && value.ty == Ty::Float);
-                        let v = if float_operand && !matches!(value.kind, ExprKind::Int(_)) {
+                        let int_target = cs_type == Some("int") || matches!(&target_ty, Ty::Builtin(b) if b.ends_with('I')) || matches!(op, "<<=" | ">>=");
+                        let v = if int_target && value.ty == Ty::Long && !matches!(value.kind, ExprKind::Int(_)) {
+                            format!("(int){}", paren(v))
+                        } else if float_operand && !matches!(value.kind, ExprKind::Int(_)) {
                             format!("(float){}", paren(v))
                         } else if matches!(value.ty, Ty::Enum(_)) {
                             format!("(int){}", paren(v))
@@ -312,7 +316,7 @@ impl Emitter<'_> {
         // `(C# element type, collection)` of a `foreach`.
         let (item_ty, source): (Ty, String) = match (&range, step) {
             (Some(args), Some(step)) if step != 0 => {
-                let ty = if l.ty == Ty::Float { Ty::Float } else { Ty::Int };
+                let ty = if matches!(l.ty, Ty::Float | Ty::Long) { l.ty.clone() } else { Ty::Int };
                 let (start, end) = match args.as_slice() {
                     [end] => ("0".to_string(), self.value(end, &ty)),
                     [start, end, ..] => (self.value(start, &ty), self.value(end, &ty)),
@@ -349,7 +353,7 @@ impl Emitter<'_> {
                 return;
             }
             (Some(args), _) => {
-                let args = args.iter().map(|a| self.value(a, &Ty::Int)).collect::<Vec<_>>().join(", ");
+                let args = args.iter().map(|a| self.value(a, &Ty::script_int())).collect::<Vec<_>>().join(", ");
                 self.uses_runtime = true;
                 (Ty::Variant, format!("Rt.Range({args})"))
             }

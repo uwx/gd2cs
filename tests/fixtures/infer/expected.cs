@@ -4,7 +4,7 @@ using System.Threading.Tasks;
 public partial class In : Node
 {
     // flags: --infer-types
-    public int Hp = 0;
+    public long Hp = 0;
     public Variant NameTag = default(Variant);
     public double Ratio = 0.0;
     public Node Target = null;
@@ -16,12 +16,12 @@ public partial class In : Node
         Ratio = 0.5;
         Target = GetNode<Node>("A");
         Target = GetNode<Node>("B");
-        int total = Add(1, 2);
+        long total = Add(1, 2);
         Variant mixed = 1;
         mixed = "one";
     }
 
-    public int Add(int a, int b)
+    public long Add(long a, long b)
     {
         return a + b;
     }

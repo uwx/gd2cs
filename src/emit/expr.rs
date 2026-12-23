@@ -106,6 +106,8 @@ impl Emitter<'_> {
             (ExprKind::Null, Ty::Variant | Ty::Unknown) => return "default(Variant)".into(),
             (ExprKind::Null, t) if t.is_object() => return "null".into(),
             (ExprKind::Null, _) => return "default".into(),
+            (ExprKind::Int(_), Ty::Int) if e.ty == Ty::Long && fits_int(e) => return self.expr(e),
+            (ExprKind::Unary(op, x), Ty::Int) if op == "-" && fits_int(x) => return self.expr(e),
             (ExprKind::Int(_), Ty::Float) => {
                 let s = self.expr(e);
                 return format!("{s}.0").replace("L.0", ".0");
@@ -262,11 +264,12 @@ impl Emitter<'_> {
         if parts.is_empty() { format!("new {tn}()") } else { format!("new {tn} {{ {} }}", parts.join(", ")) }
     }
 
-    fn int_literal(&mut self, s: &str, ty: &Ty) -> String {
+    fn int_literal(&mut self, s: &str) -> String {
         let clean: String = s.chars().filter(|c| *c != '_').collect();
         match parse_int(s) {
             Some(v) if clean.starts_with("0o") => v.to_string(),
-            _ if *ty == Ty::Long => format!("{clean}L"),
+            // A smaller literal converts implicitly.
+            Some(v) if i32::try_from(v).is_err() => format!("{clean}L"),
             _ => clean,
         }
     }
@@ -275,7 +278,7 @@ impl Emitter<'_> {
         match &e.kind {
             ExprKind::Null => "default".into(),
             ExprKind::Bool(b) => b.to_string(),
-            ExprKind::Int(s) => self.int_literal(s, &e.ty),
+            ExprKind::Int(s) => self.int_literal(s),
             ExprKind::Float(s) => float_literal(s),
             ExprKind::Str(s) => encode(s),
             ExprKind::StrName(s) => format!("new StringName({})", encode(s)),
@@ -645,6 +648,14 @@ impl Emitter<'_> {
         }
         let mut l = self.expr(a);
         let mut r = self.expr(b);
+        // C# would compute two `int` operands in 32 bits.
+        let narrow = |x: &Expr| x.ty == Ty::Int || matches!(x.kind, ExprKind::Int(_)) && fits_int(x);
+        if e.ty == Ty::Long && matches!(op, "+" | "-" | "*" | "<<") && narrow(a) && narrow(b) {
+            l = format!("(long){}", paren(l));
+        }
+        if matches!(op, "<<" | ">>") && b.ty == Ty::Long && !narrow(b) {
+            r = format!("(int){}", paren(r));
+        }
         match (&a.ty, &b.ty) {
             (Ty::Array(_), Ty::Array(_)) if op == "+" => return self.rt(format!("Concat({l}, {r})")),
             (Ty::String | Ty::StringName | Ty::NodePath, Ty::String | Ty::StringName | Ty::NodePath) => {
@@ -658,6 +669,9 @@ impl Emitter<'_> {
                     return format!("string.CompareOrdinal({l}, {r}) {op} 0");
                 }
             }
+            // Integer vectors only combine with `int`.
+            (Ty::Builtin(v), Ty::Long) if v.ends_with('I') => r = format!("(int){}", paren(r)),
+            (Ty::Long, Ty::Builtin(v)) if v.ends_with('I') => l = format!("(int){}", paren(l)),
             // GodotSharp vector operators take `float`.
             (Ty::Builtin(_), Ty::Float) => r = format!("(float){}", paren(r)),
             (Ty::Float, Ty::Builtin(_)) => l = format!("(float){}", paren(l)),
@@ -822,8 +836,10 @@ impl Emitter<'_> {
                         Some((t, packed)) if element_at == Some(i) && !t.is_dynamic() => self.element(a, t, *packed),
                         _ if matches!(a.kind, ExprKind::Null) => "default".into(),
                         // These read all 64 bits of a GDScript `int`.
-                        _ if i == 0 && a.ty.is_dynamic() && matches!(name, "num_uint64" | "hex64") => self.value(a, &Ty::Long),
+                        _ if a.ty.is_dynamic() && reads_long(name, i) => self.value(a, &Ty::Long),
+                        _ if params.get(i) == Some(&Ty::Long) && a.ty == Ty::Long && !reads_long(name, i) => self.value(a, &Ty::Int),
                         _ => match params.get(i) {
+                            Some(Ty::Long) if a.ty.is_dynamic() => self.value(a, &Ty::Int),
                             Some(p) if a.ty.is_dynamic() && !p.is_dynamic() => self.value(a, p),
                             _ => self.expr(a),
                         },
@@ -847,7 +863,8 @@ impl Emitter<'_> {
                 } else {
                     t.clone()
                 };
-                substitute(&t, &recv, &args)
+                let int = self.type_name(&Ty::script_int());
+                substitute(&t.replace("{int}", &int), &recv, &args)
             }
             Res::Api { cs, params, owner, .. } => {
                 let target = match base.map(|b| &b.ty) {
@@ -986,6 +1003,7 @@ impl Emitter<'_> {
         if let Some(f) = cs.strip_prefix("#fold:") {
             let ty = e.ty.clone();
             let mut argv: Vec<String> = args.iter().map(|a| self.value(a, &ty)).collect();
+            let f = if ty == Ty::Long { f.replace("Mathf", "System.Math") } else { f.to_string() };
             let mut code = argv.pop().unwrap_or_default();
             while let Some(a) = argv.pop() {
                 code = format!("{f}({a}, {code})");
@@ -1001,7 +1019,7 @@ impl Emitter<'_> {
                 }
             }
             "range" => {
-                let args = args.iter().map(|a| self.value(a, &Ty::Int)).collect::<Vec<_>>().join(", ");
+                let args = args.iter().map(|a| self.value(a, &Ty::script_int())).collect::<Vec<_>>().join(", ");
                 self.rt(format!("Range({args})"))
             }
             "len" => {
@@ -1057,7 +1075,7 @@ impl Emitter<'_> {
                         let argv: Vec<String> = args
                             .iter()
                             .map(|a| match a.ty {
-                                Ty::Float if ints => self.value(a, &Ty::Int),
+                                Ty::Float | Ty::Long if ints => self.value(a, &Ty::Int),
                                 Ty::Float if b != "Callable" => self.api_arg(a, "float"),
                                 _ => self.expr(a),
                             })
@@ -1215,6 +1233,19 @@ pub fn identity(builtin: &str) -> Option<&'static str> {
         "Color" => "new Color(0, 0, 0, 1)",
         _ => return None,
     })
+}
+
+fn fits_int(e: &Expr) -> bool {
+    matches!(&e.kind, ExprKind::Int(s) if parse_int(s).is_some_and(|v| i32::try_from(v).is_ok()))
+}
+
+/// Parameters the C# side takes as `long`, to keep all 64 bits.
+fn reads_long(method: &str, param: usize) -> bool {
+    match method {
+        "num_uint64" | "hex64" => param == 0,
+        "encode_u64" | "encode_s64" => param == 1,
+        _ => false,
+    }
 }
 
 fn operator_name(op: &str) -> &'static str {

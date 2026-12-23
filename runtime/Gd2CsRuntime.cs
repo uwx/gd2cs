@@ -174,6 +174,18 @@ internal static class Rt
 
     public static double FMod(double a, double b) => a % b;
 
+    public static int PosMod(int a, int b) => Mathf.PosMod(a, b);
+
+    public static long PosMod(long a, long b)
+    {
+        var m = a % b;
+        return m != 0 && (m < 0) != (b < 0) ? m + b : m;
+    }
+
+    public static int Wrap(int value, int min, int max) => Mathf.Wrap(value, min, max);
+
+    public static long Wrap(long value, long min, long max) => max == min ? min : min + PosMod(value - min, max - min);
+
     public static string Str(Variant v) => v.VariantType switch
     {
         Variant.Type.Nil => "<null>",
@@ -382,9 +394,9 @@ internal static class Rt
         _ => throw new InvalidOperationException($"{v.VariantType} has no length."),
     };
 
-    public static Godot.Collections.Array Range(int end) => Range(0, end, 1);
+    public static Godot.Collections.Array Range(long end) => Range(0, end, 1);
 
-    public static Godot.Collections.Array Range(int start, int end, int step = 1)
+    public static Godot.Collections.Array Range(long start, long end, long step = 1)
     {
         var result = new Godot.Collections.Array();
         for (var i = start; step > 0 ? i < end : step < 0 && i > end; i += step)

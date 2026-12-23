@@ -5,9 +5,9 @@ public partial class In : Node
 {
     public partial class Base : RefCounted
     {
-        public int Id;
+        public long Id;
 
-        public Base(int value)
+        public Base(long value)
         {
             Id = value;
         }

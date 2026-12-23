@@ -1,3 +1,12 @@
+thread_local! {
+    static INT32: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Selects C# `int` for GDScript `int` during conversions on this thread.
+pub fn set_int32(int32: bool) {
+    INT32.set(int32);
+}
+
 /// Static type of a GDScript value as it will exist in C#.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum Ty {
@@ -36,6 +45,19 @@ pub enum Ty {
 }
 
 impl Ty {
+    /// The type of a GDScript `int`, which is 64-bit. `Ty::Int` is a C# `int`, as engine APIs use.
+    pub fn script_int() -> Ty {
+        if INT32.get() { Ty::Int } else { Ty::Long }
+    }
+
+    /// The type a script declaration takes when it is assigned a value of this type.
+    pub fn declared_as(self) -> Ty {
+        match self {
+            Ty::Int => Ty::script_int(),
+            other => other,
+        }
+    }
+
     pub fn untyped_array() -> Ty {
         Ty::Array(Box::new(Ty::Variant))
     }

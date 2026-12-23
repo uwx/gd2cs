@@ -5,7 +5,7 @@ public partial class In : Node
 {
     public override void _Ready()
     {
-        int i = 1;
+        long i = 1;
         double f = 1.0;
         string s = "a";
         Godot.Collections.Array a = new Godot.Collections.Array { 1 };

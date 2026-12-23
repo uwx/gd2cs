@@ -291,7 +291,7 @@ impl Api {
             return Ty::Array(Box::new(self.gd_ty(e)));
         }
         match gd {
-            "int" => Ty::Int,
+            "int" => Ty::script_int(),
             "float" => Ty::Float,
             "bool" => Ty::Bool,
             "String" => Ty::String,

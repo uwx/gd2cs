@@ -9,7 +9,7 @@ public partial class In : Node
         B,
     }
 
-    public Variant Simple(In.Kind k, int n)
+    public Variant Simple(In.Kind k, long n)
     {
         switch (k)
         {
@@ -39,7 +39,7 @@ public partial class In : Node
 
     public void Complex(Variant v)
     {
-        for (int i = 0; i < 3; i++)
+        for (long i = 0; i < 3; i++)
         {
             Variant subject = v;
             bool matched = false;

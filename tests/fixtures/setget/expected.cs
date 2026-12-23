@@ -3,8 +3,8 @@ using System.Threading.Tasks;
 
 public partial class In : Node
 {
-    private int _totalBacking = 0;
-    public int Total
+    private long _totalBacking = 0;
+    public long Total
     {
         get
         {
@@ -12,20 +12,20 @@ public partial class In : Node
         }
         set
         {
-            int value2 = value;
+            long value2 = value;
             _totalBacking = value2;
         }
     }
-    private int _otherBacking = 1;
-    public int Other
+    private long _otherBacking = 1;
+    public long Other
     {
-        get => (int)GetOther();
+        get => (long)GetOther();
         set => SetOther(value);
     }
 
     private void SetOther(Variant v)
     {
-        _otherBacking = (int)v;
+        _otherBacking = (long)v;
     }
 
     private Variant GetOther()

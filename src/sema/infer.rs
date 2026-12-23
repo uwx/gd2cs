@@ -50,7 +50,7 @@ pub fn declare(asts: &[Class], syms: &mut Symbols) {
                     } else {
                         for (name, _, pos) in &e.values {
                             let mut s = Sym::new(name, SymKind::EnumValue, *pos);
-                            s.ty = Ty::Int;
+                            s.ty = Ty::script_int();
                             s.declared = true;
                             syms.classes[i].add(s);
                         }
@@ -300,6 +300,7 @@ impl Walk<'_> {
     }
 
     fn widen_sym(&mut self, class: usize, name: &str, ty: &Ty) {
+        let ty = &ty.clone().declared_as();
         if *ty == Ty::Unknown || *ty == Ty::Void {
             return;
         }
@@ -315,6 +316,7 @@ impl Walk<'_> {
     }
 
     fn widen_param(&mut self, class: usize, name: &str, idx: usize, ty: &Ty) {
+        let ty = &ty.clone().declared_as();
         if *ty == Ty::Unknown || *ty == Ty::Void {
             return;
         }
@@ -347,12 +349,12 @@ impl Walk<'_> {
     fn declare_local(&mut self, l: &mut Local, init: Option<(&Ty, bool)>) {
         let (ty, declared) = match &l.annot {
             Some(t @ TypeRef::Named(..)) => (self.syms.type_ref(self.class, t), true),
-            Some(TypeRef::Inferred) => (init.map(|i| i.0.clone()).unwrap_or(Ty::Variant), true),
+            Some(TypeRef::Inferred) => (init.map(|i| i.0.clone().declared_as()).unwrap_or(Ty::Variant), true),
             None if !self.infer && !init.is_some_and(|i| i.1) => (Ty::Variant, true),
             None => {
                 let mut ty = l.ty.clone();
                 if let Some((t, _)) = init {
-                    ty = self.syms.join(&ty, t);
+                    ty = self.syms.join(&ty, &t.clone().declared_as());
                 }
                 (ty, false)
             }
@@ -388,9 +390,9 @@ impl Walk<'_> {
                     if matches!(v.local.annot, Some(TypeRef::Inferred)) {
                         if let Some(s) = self.syms.classes[class].get_mut(&v.local.name)
                             && t != Ty::Unknown
-                            && s.ty != t
+                            && s.ty != t.clone().declared_as()
                         {
-                            s.ty = t.clone();
+                            s.ty = t.clone().declared_as();
                             s.declared = true;
                             self.changed = true;
                         }
@@ -521,7 +523,7 @@ impl Walk<'_> {
                 match (&target.kind, &target.res) {
                     (ExprKind::Ident(n), Res::Local) => {
                         let n = n.clone();
-                        let joined = self.lookup_local(&n).filter(|(_, d)| !d).map(|(t, _)| self.syms.join(t, &vt));
+                        let joined = self.lookup_local(&n).filter(|(_, d)| !d).map(|(t, _)| self.syms.join(t, &vt.clone().declared_as()));
                         if let Some(j) = joined
                             && let Some(e) = self.scopes.iter_mut().rev().find_map(|s| s.vars.get_mut(&n))
                             && e.0 != j
@@ -549,8 +551,8 @@ impl Walk<'_> {
             StmtKind::For(l, iter, body) => {
                 let it = self.expr(iter);
                 let elem = match (&iter.kind, &it) {
-                    (ExprKind::Call(f, _), _) if matches!(&f.kind, ExprKind::Ident(n) if n == "range") => Ty::Int,
-                    (_, Ty::Int | Ty::Long) => Ty::Int,
+                    (ExprKind::Call(f, _), _) if matches!(&f.kind, ExprKind::Ident(n) if n == "range") => Ty::script_int(),
+                    (_, Ty::Int | Ty::Long) => Ty::script_int(),
                     (_, Ty::Float) => Ty::Float,
                     (_, Ty::String) => Ty::String,
                     (_, Ty::Array(e)) => (**e).clone(),
@@ -562,7 +564,7 @@ impl Walk<'_> {
                 self.scopes.push(Scope { vars: HashMap::new() });
                 let ty = match &l.annot {
                     Some(t) => self.syms.type_ref(self.class, t),
-                    None => elem,
+                    None => elem.declared_as(),
                 };
                 if ty != l.ty && ty != Ty::Unknown {
                     l.ty = ty;
@@ -641,7 +643,7 @@ impl Walk<'_> {
             ExprKind::Null => Ty::Null,
             ExprKind::Bool(_) => Ty::Bool,
             ExprKind::Int(s) => {
-                if parse_int(s).is_some_and(|v| v > i32::MAX as i128 || v < i32::MIN as i128) { Ty::Long } else { Ty::Int }
+                if parse_int(s).is_some_and(|v| v > i32::MAX as i128 || v < i32::MIN as i128) { Ty::Long } else { Ty::script_int() }
             }
             ExprKind::Float(_) => Ty::Float,
             ExprKind::Str(_) => Ty::String,
@@ -674,7 +676,7 @@ impl Walk<'_> {
                 let t = self.expr(x);
                 match op.as_str() {
                     "not" => Ty::Bool,
-                    "~" if !t.is_dynamic() => Ty::Int,
+                    "~" if !t.is_dynamic() => Ty::script_int(),
                     _ => t,
                 }
             }
@@ -712,7 +714,7 @@ impl Walk<'_> {
                     Ty::String => Ty::String,
                     Ty::Unknown => Ty::Unknown,
                     Ty::Builtin(b) if b.starts_with("Vector") => {
-                        if b.ends_with('I') { Ty::Int } else { Ty::Float }
+                        if b.ends_with('I') { Ty::script_int() } else { Ty::Float }
                     }
                     _ => Ty::Variant,
                 }
@@ -786,7 +788,7 @@ impl Walk<'_> {
                 self.flag(owner, name, |s| &mut s.engine_called);
                 (Ty::Builtin("Callable".into()), res)
             }
-            SymKind::EnumValue => (Ty::Int, res),
+            SymKind::EnumValue => (Ty::script_int(), res),
             _ => (ty, res),
         }
     }
@@ -875,7 +877,8 @@ impl Walk<'_> {
                 {
                     let ty = API.cs_ty(&m.ty);
                     return if set {
-                        (Ty::Void, Res::Template(format!("{{recv}}.{} = {{0}}", m.name)))
+                        let cast = if matches!(m.ty.as_str(), "int" | "uint") { format!("({})", m.ty) } else { String::new() };
+                        (Ty::Void, Res::Template(format!("{{recv}}.{} = {cast}({{0}})", m.name)))
                     } else {
                         (ty, Res::Template(format!("{{recv}}.{}", m.name)))
                     };
@@ -1186,10 +1189,10 @@ impl Walk<'_> {
                 return (ty, Res::Cs("load".into()));
             }
             "range" => return (Ty::untyped_array(), Res::Cs("range".into())),
-            "len" => return (Ty::Int, Res::Cs("len".into())),
+            "len" => return (Ty::script_int(), Res::Cs("len".into())),
             "assert" => return (Ty::Void, Res::Cs("assert".into())),
             "get_stack" => return (Ty::untyped_array(), Res::Unmapped(name.into())),
-            "int" => return (Ty::Int, Res::Cs("convert".into())),
+            "int" => return (Ty::script_int(), Res::Cs("convert".into())),
             "float" => return (Ty::Float, Res::Cs("convert".into())),
             "bool" => return (Ty::Bool, Res::Cs("convert".into())),
             "max" | "min" => {
@@ -1224,6 +1227,19 @@ impl Walk<'_> {
                 if let Some(m) = found.first() {
                     let params = m.params.iter().map(|p| p.ty.clone()).collect();
                     let ty = if ty == Ty::Variant { API.cs_ty(&m.ty) } else { ty };
+                    // `Mathf` has no `long` overloads; its `float` ones would be chosen instead.
+                    let integers = tys.iter().all(|t| matches!(t, Ty::Int | Ty::Long)) && tys.contains(&Ty::Long);
+                    if integers && owner == "Mathf" {
+                        let cs = match m.name.as_str() {
+                            n @ ("Max" | "Min" | "Clamp" | "Abs" | "Sign") => Some(format!("System.Math.{n}")),
+                            n @ ("PosMod" | "Wrap") => Some(format!("Rt.{n}")),
+                            _ => None,
+                        };
+                        if let Some(cs) = cs {
+                            let ty = if m.name == "Sign" { Ty::Int } else { Ty::Long };
+                            return (ty, Res::Api { cs, kind: ApiKind::Method, params: vec!["long".into(); tys.len()], owner: None });
+                        }
+                    }
                     return (ty, Res::Api { cs: format!("{owner}.{}", m.name), kind: ApiKind::Method, params, owner: Some(owner.into()) });
                 }
             }
@@ -1273,7 +1289,7 @@ pub fn binary_ty(syms: &Symbols, l: &Ty, op: &str, r: &Ty) -> Ty {
         (Array(_), Array(_)) if op == "+" => syms.join(l, r),
         (Float, x) | (x, Float) if x.is_numeric() => Float,
         (Long, x) | (x, Long) if x.is_numeric() => Long,
-        (x, y) if x.is_numeric() && y.is_numeric() => Int,
+        (x, y) if x.is_numeric() && y.is_numeric() => Ty::script_int(),
         (Builtin(a), Builtin(b)) => {
             // Transform * point yields the point type.
             let transforms = a.starts_with("Transform") || a == "Basis" || a == "Quaternion" || a == "Projection";

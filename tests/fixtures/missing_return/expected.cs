@@ -3,7 +3,7 @@ using System.Threading.Tasks;
 
 public partial class In : Node
 {
-    public string SignOf(int x)
+    public string SignOf(long x)
     {
         if (x > 0)
         {
@@ -16,7 +16,7 @@ public partial class In : Node
         return default;
     }
 
-    public int Both(int x)
+    public long Both(long x)
     {
         if (x > 0)
         {

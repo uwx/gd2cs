@@ -20,6 +20,7 @@ fn render(case: &Path) -> String {
         output: output.clone(),
         infer_types: flags.contains("--infer-types"),
         lower: flags.contains("--lower"),
+        int32: flags.contains("--int32"),
         ..Options::default()
     })
     .unwrap();

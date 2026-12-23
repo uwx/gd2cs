@@ -8,18 +8,18 @@ public partial class Annotated : Node
 {
     [ExportGroup("Stats", "stat_")]
     [Export]
-    public int StatHp = 3;
+    public long StatHp = 3;
     [Export(PropertyHint.Range, "0,10,0.5,or_greater")]
     public double Ranged = 1.0;
     [Export(PropertyHint.Enum, "Fire,Ice")]
-    public int Element;
+    public long Element;
     [Export(PropertyHint.File, "*.json")]
     public string FilePath = "";
     [Export(PropertyHint.Flags, "A,B")]
-    public int Bits = 0;
+    public long Bits = 0;
     [Export(PropertyHint.MultilineText, "")]
     public string Text = "";
-    public static int Count = 0;
+    public static long Count = 0;
     /// Documented.
     public static readonly PackedScene Scene = GD.Load<PackedScene>("res://main.tscn");
 

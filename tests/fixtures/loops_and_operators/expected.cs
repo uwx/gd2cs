@@ -7,13 +7,13 @@ public partial class In : Node
     {
         Godot.Collections.Dictionary d = new Godot.Collections.Dictionary { { "a", 1 } };
         Godot.Collections.Array arr = new Godot.Collections.Array { 1, 2, 3 };
-        for (int i = 10; i > 0; i -= 2)
+        for (long i = 10; i > 0; i -= 2)
         {
             GD.Print(Rt.Join(i));
         }
-        foreach (Variant item in Rt.Range(0, 10, (int)arr[0]))
+        foreach (Variant item in Rt.Range(0, 10, (long)arr[0]))
         {
-            int i2 = (int)item;
+            long i2 = (long)item;
             GD.Print(Rt.Join(i2));
         }
         foreach (Variant key in d.Keys)
@@ -30,18 +30,18 @@ public partial class In : Node
             v = Rt.Op(Variant.Operator.Add, v, 1);
             GD.Print(Rt.Join(v));
         }
-        GD.Print(Rt.Join((int)Mathf.Pow((double)2, (double)8), Mathf.Pow((double)2.0, (double)2)));
+        GD.Print(Rt.Join((long)Mathf.Pow((double)2, (double)8), Mathf.Pow((double)2.0, (double)2)));
         GD.Print(Rt.Join(arr.Contains(1), !d.ContainsKey("a")));
         GD.Print(Rt.Join(Rt.Format("%s and %d", "x", 2)));
         GD.Print(Rt.Join(arr[^1]));
         GD.Print(Rt.Join(((arr.Count > 2) ? "yes" : "no")));
-        Callable f = Callable.From(Variant (int x) =>
+        Callable f = Callable.From(Variant (long x) =>
         {
             return x + 1;
         });
         GD.Print(Rt.Join(f.Call(1)));
         Node2D n = (GetNodeOrNull<Node>("x") as Node2D);
         GD.Print(Rt.Join((n is Sprite2D), !(n is Node), ((1 != 0) && (!(0 != 0))) || false));
-        GD.Print(Rt.Join(Mathf.Max(1, Mathf.Max(2, 3)), Mathf.Min(1.5, 2.0), Mathf.Abs(-3), arr.Count, Mathf.Clamp(5, 0, 1), ((int)"4".ToInt()), 2.0, Rt.Str(1, "a")));
+        GD.Print(Rt.Join(System.Math.Max(1, System.Math.Max(2, 3)), Mathf.Min(1.5, 2.0), System.Math.Abs(-3), arr.Count, System.Math.Clamp(5, 0, 1), ((long)"4".ToInt()), 2.0, Rt.Str(1, "a")));
     }
 }
