@@ -932,7 +932,7 @@ impl Walk<'_> {
             (Ty::Dict(_, v), "values") => Some(Ty::Array(v.clone())),
             (Ty::Array(_), "duplicate" | "slice" | "filter") => Some(ty.clone()),
             // Hashes are unsigned 32-bit.
-            (_, "hash") => Some(Ty::Long),
+            (_, "hash" | "get_id") => Some(Ty::Long),
             (Ty::Packed(_), "decode_u32" | "decode_u64" | "decode_s64") => Some(Ty::Long),
             _ => ret,
         };
@@ -1288,9 +1288,15 @@ pub fn binary_ty(syms: &Symbols, l: &Ty, op: &str, r: &Ty) -> Ty {
     }
 }
 
-fn builtin_class(t: &Ty) -> &str {
+/// The extension API class whose methods a value of type `t` has.
+pub fn builtin_class(t: &Ty) -> &str {
     match t {
         Ty::Builtin(b) => API.gd_builtin_name(b),
+        Ty::Array(_) => "Array",
+        Ty::Dict(..) => "Dictionary",
+        Ty::Packed(e) => packed_name(e),
+        Ty::NodePath => "NodePath",
+        Ty::Meta(t) => builtin_class(t),
         _ => "String",
     }
 }

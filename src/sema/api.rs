@@ -64,6 +64,8 @@ pub struct ExtFn {
     pub return_type: Option<String>,
     #[serde(default)]
     pub return_value: Option<ExtRet>,
+    #[serde(default)]
+    pub arguments: Vec<ExtRet>,
 }
 
 #[derive(Deserialize)]
@@ -369,6 +371,13 @@ impl Api {
         Some(m.return_type.as_deref().map(|t| self.gd_ty(t)).unwrap_or(Ty::Void))
     }
 
+    /// Parameter types of a builtin method.
+    pub fn builtin_params(&self, class: &str, method: &str) -> Vec<Ty> {
+        let class = self.ext_builtins.get(class).map(|i| &self.ext.builtin_classes[*i]);
+        let method = class.and_then(|c| c.methods.iter().find(|m| m.name == method));
+        method.map(|m| m.arguments.iter().map(|a| self.gd_ty(&a.ty)).collect()).unwrap_or_default()
+    }
+
     pub fn builtin_member_ty(&self, class: &str, member: &str) -> Option<Ty> {
         let c = &self.ext.builtin_classes[*self.ext_builtins.get(class)?];
         c.members.iter().find(|m| m.name == member).map(|m| self.gd_ty(&m.ty))
@@ -437,6 +446,10 @@ mod tests {
                 "AABB" => &["Aabb"],
                 // C# arrays: only overrides apply.
                 n if n.starts_with("Packed") => &[],
+                "Vector2i" => &["Vector2I"],
+                "Vector3i" => &["Vector3I"],
+                "Vector4i" => &["Vector4I"],
+                "Rect2i" => &["Rect2I"],
                 n => std::slice::from_ref(Box::leak(Box::new(n))),
             };
             for m in &class.methods {

@@ -2,7 +2,7 @@
 
 use super::csharp::{Emitter, enum_value_cs, falls_through};
 use crate::sema::api::API;
-use crate::sema::infer::{REFLECTIVE, parse_int};
+use crate::sema::infer::{REFLECTIVE, builtin_class, parse_int};
 use crate::sema::naming::{self, escape};
 use crate::sema::symbols::SymKind;
 use crate::sema::types::{ApiKind, Res, Ty};
@@ -804,6 +804,11 @@ impl Emitter<'_> {
                     Some(Ty::Packed(t)) => Some(((**t).clone(), true)),
                     _ => None,
                 };
+                // The bridge takes `Variant`; C# helpers need the parameter types.
+                let params = match base {
+                    Some(b) if !t.starts_with("Rt.Gd") => API.builtin_params(builtin_class(&b.ty), name),
+                    _ => Vec::new(),
+                };
                 // Which argument is an element of the collection; the others are indices or collections.
                 let element_at = match name {
                     "append" | "push_back" | "push_front" | "fill" | "has" | "find" | "rfind" | "count" | "erase" | "bsearch" => Some(0),
@@ -816,7 +821,12 @@ impl Emitter<'_> {
                     .map(|(i, a)| match &elem {
                         Some((t, packed)) if element_at == Some(i) && !t.is_dynamic() => self.element(a, t, *packed),
                         _ if matches!(a.kind, ExprKind::Null) => "default".into(),
-                        _ => self.expr(a),
+                        // These read all 64 bits of a GDScript `int`.
+                        _ if i == 0 && a.ty.is_dynamic() && matches!(name, "num_uint64" | "hex64") => self.value(a, &Ty::Long),
+                        _ => match params.get(i) {
+                            Some(p) if a.ty.is_dynamic() && !p.is_dynamic() => self.value(a, p),
+                            _ => self.expr(a),
+                        },
                     })
                     .collect();
                 if t.contains("Rt.") {
@@ -825,7 +835,7 @@ impl Emitter<'_> {
                 // Extension methods and properties of `string` do not convert their receiver.
                 // The bridge passes the value on with its own type.
                 let recv = match base.map(|b| &b.ty) {
-                    Some(Ty::StringName | Ty::NodePath) if !t.starts_with("Rt.Gd") => format!("((string){recv})"),
+                    Some(Ty::StringName) if !t.starts_with("Rt.Gd") => format!("((string){recv})"),
                     _ => recv,
                 };
                 let t = if t.contains("{as}") {
@@ -1017,6 +1027,10 @@ impl Emitter<'_> {
                         paren(code)
                     }
                     (Ty::Array(_), []) => "new Godot.Collections.Array()".into(),
+                    (Ty::Packed(_), []) => {
+                        let tn = self.type_name(&ty);
+                        format!("System.Array.Empty<{}>()", tn.trim_end_matches("[]"))
+                    }
                     (Ty::Dict(..), []) => "new Godot.Collections.Dictionary()".into(),
                     (Ty::Builtin(b), []) if identity(b).is_some() => identity(b).unwrap_or_default().into(),
                     (Ty::Array(_) | Ty::Dict(..) | Ty::Packed(_), [a]) => {

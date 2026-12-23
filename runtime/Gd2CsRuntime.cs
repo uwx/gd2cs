@@ -350,7 +350,8 @@ internal static class Rt
                 }
                 break;
         }
-        throw new InvalidOperationException($"Cannot call '{method}' on {target.VariantType}.");
+        // Any other built-in method.
+        return Bridge('b', "return Callable.create(a0, a1).callv(a2)", [target, method, new Godot.Collections.Array(args)]);
     }
 
     public static bool In(Variant needle, Variant hay) => hay.VariantType switch
@@ -576,52 +577,353 @@ internal static class Rt
 
     /// <summary>Signal.get_connections without the connection GodotSharp adds for C# events.</summary>
     public static Godot.Collections.Array Connections(Signal signal) =>
-        Bridge("return a0.get_connections().filter(func(c): return not str(c.callable).contains(\"EventSignalMiddleman\"))", [signal]).AsGodotArray();
+        Bridge('b', "return a0.get_connections().filter(func(c): return not str(c.callable).contains(\"EventSignalMiddleman\"))", [signal]).AsGodotArray();
 
     public static Callable Create(Variant target, StringName method) =>
         target.VariantType == Variant.Type.Object
             ? new Callable(target.AsGodotObject(), method)
             : throw new NotSupportedException("GodotSharp cannot hold a Callable on a value that is not an Object.");
 
-    static readonly Dictionary<string, Callable> Bridges = new();
+    static readonly Dictionary<(char Kind, string Name, int Count), Callable> Bridges = new();
+
+    static string Arguments(int from, int count) => string.Join(", ", Enumerable.Range(from, count - from).Select(i => "a" + i));
 
     /// <summary>
-    /// Evaluates a GDScript expression over <c>a0</c>..<c>aN</c>, for built-ins that GodotSharp does not expose.
+    /// Evaluates GDScript over <c>a0</c>..<c>aN</c>, for built-ins that GodotSharp does not expose.
+    /// Compiled once per name and argument count.
     /// </summary>
-    static Variant Bridge(string body, Variant[] args)
+    static Variant Bridge(char kind, string name, Variant[] args)
     {
-        var key = args.Length + body;
-        if (!Bridges.TryGetValue(key, out var function))
+        if (!Bridges.TryGetValue((kind, name, args.Length), out var function))
         {
-            var parameters = string.Join(", ", Enumerable.Range(0, args.Length).Select(i => "a" + i));
-            var script = new GDScript { SourceCode = $"static func f({parameters}):\n\t{body}\n" };
+            var n = args.Length;
+            var body = kind switch
+            {
+                'm' => $"return a0.{name}({Arguments(1, n)})",
+                'v' => $"a0.{name}({Arguments(1, n)})",
+                's' => $"return {name}({Arguments(0, n)})",
+                _ => name,
+            };
+            var script = new GDScript { SourceCode = $"static func f({Arguments(0, n)}):\n\t{body}\n" };
             if (script.Reload() != Error.Ok)
                 throw new InvalidOperationException($"Cannot compile '{body}'.");
-            Bridges[key] = function = new Callable(script, "f");
+            Bridges[(kind, name, n)] = function = new Callable(script, "f");
         }
         return function.Call(args);
     }
 
-    static string Arguments(int from, int count) => string.Join(", ", Enumerable.Range(from, count - from).Select(i => "a" + i));
-
     /// <summary>A method on a value.</summary>
-    public static Variant Gd(string method, params Variant[] args) => Bridge($"return a0.{method}({Arguments(1, args.Length)})", args);
+    public static Variant Gd(string method, params Variant[] args) => Bridge('m', method, args);
 
-    public static void GdVoid(string method, params Variant[] args) => Bridge($"a0.{method}({Arguments(1, args.Length)})", args);
+    public static void GdVoid(string method, params Variant[] args) => Bridge('v', method, args);
 
     /// <summary>A static method or global function, such as <c>String.humanize_size</c>.</summary>
-    public static Variant GdStatic(string function, params Variant[] args) => Bridge($"return {function}({Arguments(0, args.Length)})", args);
+    public static Variant GdStatic(string function, params Variant[] args) => Bridge('s', function, args);
 
-    /// <summary>A method that changes a packed array, which crosses the bridge by value.</summary>
-    public static Variant GdMut<[MustBeVariant] T>(ref T self, string method, bool returns, params Variant[] args)
+    public static bool IsOrthonormal(Basis b) =>
+        Mathf.IsEqualApprox(b.Column0.LengthSquared(), 1) && Mathf.IsEqualApprox(b.Column1.LengthSquared(), 1) && Mathf.IsEqualApprox(b.Column2.LengthSquared(), 1) && Orthogonal(b);
+
+    public static bool IsConformal(Basis b)
     {
-        var all = new Variant[args.Length + 1];
-        all[0] = Variant.From(self);
-        args.CopyTo(all, 1);
-        var call = $"a0.{method}({Arguments(1, all.Length)})";
-        var result = Bridge(returns ? $"var r = {call}\n\treturn [r, a0]" : $"{call}\n\treturn [null, a0]", all).AsGodotArray();
-        self = result[1].As<T>();
-        return result[0];
+        var x = b.Column0.LengthSquared();
+        return Mathf.IsEqualApprox(x, b.Column1.LengthSquared()) && Mathf.IsEqualApprox(x, b.Column2.LengthSquared()) && Orthogonal(b);
+    }
+
+    static bool Orthogonal(Basis b) =>
+        Mathf.IsZeroApprox(b.Column0.Dot(b.Column1)) && Mathf.IsZeroApprox(b.Column0.Dot(b.Column2)) && Mathf.IsZeroApprox(b.Column1.Dot(b.Column2));
+
+    public static bool IsConformal(Transform2D t) =>
+        Mathf.IsEqualApprox(t.X.X, t.Y.Y) && Mathf.IsEqualApprox(t.X.Y, -t.Y.X) ||
+        Mathf.IsEqualApprox(t.X.X, -t.Y.Y) && Mathf.IsEqualApprox(t.X.Y, t.Y.X);
+
+    public static Transform2D LookingAt(Transform2D t, Vector2 target = default)
+    {
+        var result = new Transform2D(t.Rotation, t.Origin);
+        result = new Transform2D(result.Rotation + (t.AffineInverse() * target * t.Scale).Angle(), result.Origin);
+        return result;
+    }
+
+    public static Variant IntersectsRay(Aabb box, Vector3 from, Vector3 direction)
+    {
+        var end = box.Position + box.Size;
+        float near = -1e20f, far = 1e20f;
+        var axis = 0;
+        for (var i = 0; i < 3; i++)
+        {
+            if (direction[i] == 0)
+            {
+                if (from[i] < box.Position[i] || from[i] > end[i]) return default;
+                continue;
+            }
+            var (a, b) = ((box.Position[i] - from[i]) / direction[i], (end[i] - from[i]) / direction[i]);
+            if (a > b) (a, b) = (b, a);
+            if (a >= near) (near, axis) = (a, i);
+            if (b < far)
+            {
+                if (b < 0) return default;
+                far = b;
+            }
+            if (near > far) return default;
+        }
+        // A ray starting inside reports its origin.
+        if (near < 0) return from;
+        var point = from + direction * near;
+        point[axis] = direction[axis] >= 0 ? box.Position[axis] : end[axis];
+        return point;
+    }
+
+    public static Color Hex64(long hex) =>
+        new((ushort)(hex >> 48) / 65535f, (ushort)(hex >> 32) / 65535f, (ushort)(hex >> 16) / 65535f, (ushort)hex / 65535f);
+
+    public static string GetSlice(string s, string splitter, int slice)
+    {
+        if (s.Length == 0 || splitter.Length == 0 || slice < 0) return "";
+        var start = 0;
+        for (var i = 0; ; i++)
+        {
+            var next = s.IndexOf(splitter, start, StringComparison.Ordinal);
+            // Without any splitter, every index yields the whole string.
+            if (next < 0 && i == 0) return s;
+            if (i == slice) return next < 0 ? s[start..] : s[start..next];
+            if (next < 0) return "";
+            start = next + splitter.Length;
+        }
+    }
+
+    public static string GetSliceC(string s, int splitter, int slice)
+    {
+        if (s.Length == 0 || slice < 0) return "";
+        var parts = splitter == 0 ? [s] : s.Split(char.ConvertFromUtf32(splitter));
+        return slice < parts.Length ? parts[slice] : "";
+    }
+
+    public static int GetSliceCount(string s, string splitter)
+    {
+        if (s.Length == 0 || splitter.Length == 0) return 0;
+        var count = 1;
+        for (var i = s.IndexOf(splitter, StringComparison.Ordinal); i >= 0; i = s.IndexOf(splitter, i + splitter.Length, StringComparison.Ordinal))
+            count++;
+        return count;
+    }
+
+    public static string ReplaceChar(string s, int key, int with) =>
+        key == 0 || with == 0 ? s : s.Replace(char.ConvertFromUtf32(key), char.ConvertFromUtf32(with), StringComparison.Ordinal);
+
+    public static string RemoveChar(string s, int key) =>
+        key == 0 ? s : s.Replace(char.ConvertFromUtf32(key), "", StringComparison.Ordinal);
+
+    public static string ReplaceChars(string s, string keys, int with) => with == 0 ? s : MapChars(s, keys, char.ConvertFromUtf32(with));
+
+    public static string RemoveChars(string s, string keys) => MapChars(s, keys, "");
+
+    static string MapChars(string s, string keys, string with)
+    {
+        if (keys.Length == 0) return s;
+        var set = keys.EnumerateRunes().ToHashSet();
+        var result = new System.Text.StringBuilder(s.Length);
+        Span<char> buffer = stackalloc char[2];
+        foreach (var rune in s.EnumerateRunes())
+        {
+            if (set.Contains(rune)) result.Append(with);
+            else result.Append(buffer[..rune.EncodeToUtf16(buffer)]);
+        }
+        return result.ToString();
+    }
+
+    public static string[] RSplit(string s, string splitter, bool allowEmpty = true, int maxSplit = 0)
+    {
+        var result = new List<string>();
+        var remaining = s.Length;
+        while (true)
+        {
+            if (remaining < splitter.Length || maxSplit > 0 && maxSplit == result.Count)
+            {
+                if (allowEmpty || remaining > 0) result.Add(s[..remaining]);
+                break;
+            }
+            int edge;
+            if (splitter.Length == 0)
+            {
+                // One character, which may be a surrogate pair.
+                edge = remaining - (remaining > 1 && char.IsLowSurrogate(s[remaining - 1]) ? 2 : 1);
+                if (edge == 0) edge = -1;
+            }
+            else
+            {
+                edge = s.AsSpan(0, remaining).LastIndexOf(splitter);
+            }
+            if (edge < 0)
+            {
+                result.Add(s[..remaining]);
+                break;
+            }
+            var start = edge + splitter.Length;
+            if (allowEmpty || start < remaining) result.Add(s[start..remaining]);
+            remaining = edge;
+        }
+        result.Reverse();
+        return result.ToArray();
+    }
+
+    public static string NumUInt64(long number, int radix = 10, bool upper = false)
+    {
+        if (radix < 2 || radix > 36) return "";
+        var n = unchecked((ulong)number);
+        Span<char> digits = stackalloc char[64];
+        var i = digits.Length;
+        do
+        {
+            var d = (int)(n % (ulong)radix);
+            digits[--i] = (char)(d < 10 ? '0' + d : (upper ? 'A' : 'a') + d - 10);
+            n /= (ulong)radix;
+        }
+        while (n != 0);
+        return new string(digits[i..]);
+    }
+
+    // Godot's wchar_t is UTF-16 on Windows and UTF-32 elsewhere.
+    static System.Text.Encoding WChar => OperatingSystem.IsWindows() ? System.Text.Encoding.Unicode : System.Text.Encoding.UTF32;
+
+    public static byte[] ToWChar(string s) => WChar.GetBytes(s);
+
+    public static string FromWChar(byte[] bytes) => OperatingSystem.IsWindows() ? bytes.GetStringFromUtf16() : bytes.GetStringFromUtf32();
+
+    static bool Predicate(Callable f, Variant item, out bool match)
+    {
+        var result = f.Call(item);
+        match = result.VariantType == Variant.Type.Bool && result.AsBool();
+        if (result.VariantType == Variant.Type.Bool) return true;
+        GD.PushError("Return type of callable must be boolean.");
+        return false;
+    }
+
+    public static int FindCustom(Variant array, Callable f, int from = 0)
+    {
+        var a = array.AsGodotArray();
+        if (from < 0) return -1;
+        for (var i = from; i < a.Count; i++)
+        {
+            if (!Predicate(f, a[i], out var match)) return -1;
+            if (match) return i;
+        }
+        return -1;
+    }
+
+    public static int RFindCustom(Variant array, Callable f, int from = -1)
+    {
+        var a = array.AsGodotArray();
+        if (from < 0) from += a.Count;
+        if (from < 0 || from >= a.Count) from = a.Count - 1;
+        for (var i = from; i >= 0; i--)
+        {
+            if (!Predicate(f, a[i], out var match)) return -1;
+            if (match) return i;
+        }
+        return -1;
+    }
+
+    public static int BinarySearchCustom(Variant array, Variant value, Callable less, bool before = true)
+    {
+        var a = array.AsGodotArray();
+        int low = 0, high = a.Count;
+        while (low < high)
+        {
+            var middle = (low + high) / 2;
+            var right = before ? Truthy(less.Call(a[middle], value)) : !Truthy(less.Call(value, a[middle]));
+            if (right) low = middle + 1;
+            else high = middle;
+        }
+        return low;
+    }
+
+    public static int BinarySearch<T>(T[] a, Func<T, T, bool> less, T value, bool before = true)
+    {
+        int low = 0, high = a.Length;
+        while (low < high)
+        {
+            var middle = (low + high) / 2;
+            if (before ? less(a[middle], value) : !less(value, a[middle])) low = middle + 1;
+            else high = middle;
+        }
+        return low;
+    }
+
+    /// <summary>Dictionary.sort: reorders in place, so that other references see it.</summary>
+    public static void SortKeys(Variant dictionary)
+    {
+        var d = dictionary.AsGodotDictionary();
+        if (d.IsReadOnly) return;
+        // Array.Sort uses the same Variant ordering as Dictionary.sort.
+        var keys = new Godot.Collections.Array(d.Keys.ToArray());
+        keys.Sort();
+        var values = keys.Select(k => d[k]).ToArray();
+        d.Clear();
+        for (var i = 0; i < values.Length; i++) d[keys[i]] = values[i];
+    }
+
+    public static Variant FindKey(Variant dictionary, Variant value)
+    {
+        foreach (var (key, found) in dictionary.AsGodotDictionary())
+            if (Matches(found, value)) return key;
+        return default;
+    }
+
+    public static Variant GetOrAdd(Variant dictionary, Variant key, Variant fallback = default)
+    {
+        var d = dictionary.AsGodotDictionary();
+        if (d.TryGetValue(key, out var found)) return found;
+        d[key] = fallback;
+        return fallback;
+    }
+
+    public static Godot.Collections.Dictionary Merged(Variant dictionary, Godot.Collections.Dictionary other, bool overwrite = false)
+    {
+        var result = dictionary.AsGodotDictionary().Duplicate();
+        result.Merge(other, overwrite);
+        return result;
+    }
+
+    public static byte[] Compress(byte[] bytes, int mode = 0) => GD.Compress(bytes, (FileAccess.CompressionMode)mode);
+
+    public static byte[] Decompress(byte[] bytes, long size, int mode = 0) => GD.Decompress(bytes, size, (FileAccess.CompressionMode)mode);
+
+    public static byte[] DecompressDynamic(byte[] bytes, long max, int mode = 0) => GD.DecompressDynamic(bytes, max, (FileAccess.CompressionMode)mode);
+
+    public static Variant DecodeVar(byte[] bytes, long offset, bool objects = false)
+    {
+        var value = objects ? GD.BytesToVarWithObjects(bytes.AsSpan((int)offset)) : GD.BytesToVar(bytes.AsSpan((int)offset));
+        // GD.BytesToVar reports failure as this string, where the method returns null.
+        return value.VariantType == Variant.Type.String && value.AsString() == "Not enough bytes for decoding bytes, or invalid format."
+            ? default
+            : value;
+    }
+
+    public static int EncodeVar(byte[] bytes, long offset, Variant value, bool objects = false)
+    {
+        var encoded = objects ? GD.VarToBytesWithObjects(value) : GD.VarToBytes(value);
+        if (offset < 0 || offset + encoded.Length > bytes.Length) return -1;
+        encoded.CopyTo(bytes, (int)offset);
+        return encoded.Length;
+    }
+
+    public static void ByteSwap(byte[] bytes, int width, long offset = 0, long count = -1)
+    {
+        if (offset < 0 || offset >= bytes.Length) return;
+        if (count < 0) count = (bytes.Length - offset) / width;
+        if (offset + count * width > bytes.Length) return;
+        for (var i = 0; i < count; i++)
+            Array.Reverse(bytes, (int)(offset + (long)i * width), width);
+    }
+
+    public static byte[] ToBytes(string[] strings)
+    {
+        var bytes = new List<byte>();
+        foreach (var s in strings)
+        {
+            bytes.AddRange(System.Text.Encoding.UTF8.GetBytes(s ?? ""));
+            bytes.Add(0);
+        }
+        return bytes.ToArray();
     }
 
     public static int Sign(int v) => Math.Sign(v);

@@ -97,7 +97,7 @@ The command exits with status 0 on success, 1 if the conversion has errors, and 
 
 ## Limitations
 
-- Some built-in methods are run through GDScript because C# has no equivalent. They behave the same but are slower, so avoid them in code that runs every frame. They appear as `Rt.Gd` calls in the C# output.
+- Some built-in methods, mainly typed collection and `Callable` queries and locale-aware string rules, are run through GDScript. They behave the same but are slower, so avoid them in code that runs every frame. They appear as `Rt.Gd` calls in the C# output.
 - `Callable.create` works with objects only.
 - Testing covers small sample projects and Godot's Dodge the Creeps demo. A successful build does not guarantee that a larger game behaves as it did before, so test it thoroughly.
 
