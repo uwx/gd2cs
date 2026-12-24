@@ -116,4 +116,6 @@ Keep your project under version control or keep a backup while you move to the C
 
 ## License
 
-[MIT](LICENSE)
+gd2cs is under the [MIT license](LICENSE).
+
+The C# code it generates is yours. You can use and distribute it, including the `Gd2CsRuntime.cs` helper file, without crediting gd2cs. See the [exception](LICENSE-EXCEPTION) for the exact terms.

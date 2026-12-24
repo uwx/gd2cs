@@ -1,0 +1,17 @@
+gd2cs runtime and output exception
+
+gd2cs is licensed under the MIT License (see LICENSE). As an additional
+permission from the copyright holders:
+
+1. Runtime file. You may use, copy, modify, and distribute
+   runtime/Gd2CsRuntime.cs, and any copy of it that gd2cs writes, with or
+   without changes, for any purpose, without including the copyright notice or
+   the permission notice of the MIT License.
+
+2. Output. The copyright holders of gd2cs claim no rights in the files that
+   gd2cs generates from your project. Any gd2cs code or text that ends up in
+   those files is covered by the permission in section 1.
+
+The runtime file and the output are provided "as is", without warranty of any
+kind, and the MIT License's disclaimer of warranty and liability applies to
+them.
