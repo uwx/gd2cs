@@ -1,5 +1,5 @@
 //! Converts every `tests/fixtures/<case>/in.gd` and compares with `expected.cs`.
-//! A first line `# flags: ...` passes options. `GD2CS_BLESS=1` rewrites the expectations.
+//! A first line `# options: ...` names fields of `Options` to turn on. `GD2CS_BLESS=1` rewrites the expectations.
 
 use gd2cs::{Options, convert};
 use std::path::Path;
@@ -7,7 +7,7 @@ use std::path::Path;
 /// Generated files, diagnostics first.
 fn render(case: &Path) -> String {
     let source = std::fs::read_to_string(case.join("in.gd")).unwrap();
-    let flags = source.lines().next().and_then(|l| l.strip_prefix("# flags:")).unwrap_or("");
+    let options = source.lines().next().and_then(|l| l.strip_prefix("# options:")).unwrap_or("");
     let name = case.file_name().unwrap().to_str().unwrap();
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("golden").join(name);
     let _ = std::fs::remove_dir_all(&dir);
@@ -18,9 +18,9 @@ fn render(case: &Path) -> String {
     let report = convert(&Options {
         input,
         output: output.clone(),
-        infer_types: flags.contains("--infer-types"),
-        lower: flags.contains("--lower"),
-        int32: flags.contains("--int32"),
+        infer_types: options.contains("infer_types"),
+        lower: options.contains("lower"),
+        int32: options.contains("int32"),
         ..Options::default()
     })
     .unwrap();

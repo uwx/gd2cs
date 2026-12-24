@@ -1,4 +1,4 @@
-# flags: --lower
+# options: lower
 extends Node
 
 @export var exported = [1]

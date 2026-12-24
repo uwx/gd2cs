@@ -1,4 +1,4 @@
-# flags: --infer-types
+# options: infer_types
 extends Node
 
 var hp = 0

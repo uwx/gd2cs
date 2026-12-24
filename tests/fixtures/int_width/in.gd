@@ -1,4 +1,4 @@
-# flags: --infer-types
+# options: infer_types
 extends Node2D
 
 var total := 0

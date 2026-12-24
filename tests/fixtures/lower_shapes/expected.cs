@@ -3,7 +3,7 @@ using System.Threading.Tasks;
 
 public partial class In : Node
 {
-    // flags: --lower
+    // options: lower
     private Config _config = new Config { Hp = 5, Title = "boss" };
     private Point _point = new Point(X: 1, Y: 2);
     private System.Collections.Generic.Dictionary<string, long> _scores = new System.Collections.Generic.Dictionary<string, long>();

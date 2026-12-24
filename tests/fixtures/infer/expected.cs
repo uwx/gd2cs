@@ -3,7 +3,7 @@ using System.Threading.Tasks;
 
 public partial class In : Node
 {
-    // flags: --infer-types
+    // options: infer_types
     public long Hp = 0;
     public Variant NameTag = default(Variant);
     public double Ratio = 0.0;

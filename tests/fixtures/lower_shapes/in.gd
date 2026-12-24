@@ -1,4 +1,4 @@
-# flags: --lower
+# options: lower
 extends Node
 
 var _config = {"hp": 5, "title": "boss"}

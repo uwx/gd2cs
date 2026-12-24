@@ -3,7 +3,7 @@ using System.Threading.Tasks;
 
 public partial class In : Node2D
 {
-    // flags: --infer-types --int32
+    // options: infer_types int32
     public int Total = 0;
     public Godot.Collections.Array<int> Cells = new Godot.Collections.Array<int> { 1 };
 

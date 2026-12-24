@@ -19,7 +19,9 @@ pub(crate) const RUNTIME: &str = include_str!("../runtime/Gd2CsRuntime.cs");
 pub struct Options {
     pub input: PathBuf,
     pub output: PathBuf,
+    /// Discover types of unannotated declarations from the whole project.
     pub infer_types: bool,
+    /// Replace collections that never reach the engine with C# types. Implies `infer_types`.
     pub lower: bool,
     pub rename_referenced: bool,
     pub force: bool,

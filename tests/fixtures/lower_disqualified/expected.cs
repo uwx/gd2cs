@@ -11,7 +11,7 @@ using System.Threading.Tasks;
 
 public partial class In : Node
 {
-    // flags: --lower
+    // options: lower
     [Export]
     public Godot.Collections.Array Exported = new Godot.Collections.Array { 1 };
     public Godot.Collections.Array Printed = new Godot.Collections.Array { 1 };

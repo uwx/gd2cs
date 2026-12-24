@@ -19,12 +19,12 @@ enum Command {
         /// Output directory; must be empty unless --force
         #[arg(short, long)]
         output: PathBuf,
-        /// Discover types of unannotated declarations from the whole project
+        /// Leave unannotated declarations untyped (implies --no-lower)
         #[arg(long)]
-        infer_types: bool,
-        /// Replace collections that never reach the engine with C# types (implies --infer-types)
+        no_infer_types: bool,
+        /// Keep every array and dictionary a Godot collection
         #[arg(long)]
-        lower: bool,
+        no_lower: bool,
         /// Also rename members referenced by scenes and resources, rewriting the references
         #[arg(long)]
         rename_referenced: bool,
@@ -38,8 +38,9 @@ enum Command {
 }
 
 fn main() -> ExitCode {
-    let Command::Convert { input, output, infer_types, lower, rename_referenced, force, int32 } = Cli::parse().command;
-    let opts = Options { input, output, infer_types, lower, rename_referenced, force, int32 };
+    let Command::Convert { input, output, no_infer_types, no_lower, rename_referenced, force, int32 } = Cli::parse().command;
+    let infer_types = !no_infer_types;
+    let opts = Options { input, output, infer_types, lower: infer_types && !no_lower, rename_referenced, force, int32 };
     match convert(&opts) {
         Ok(report) => {
             for d in &report.diagnostics {

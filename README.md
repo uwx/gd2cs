@@ -25,7 +25,7 @@ cargo install --path .
 Pass the folder that contains `project.godot` and an output folder outside it:
 
 ```sh
-gd2cs convert path/to/my-game -o path/to/my-game-cs --infer-types
+gd2cs convert path/to/my-game -o path/to/my-game-cs
 ```
 
 Then build the result:
@@ -51,17 +51,17 @@ gd2cs cannot see your scenes in this mode, so it keeps the names of members that
 
 | Option | Effect |
 | --- | --- |
-| `--infer-types` | Work out the types of untyped code |
-| `--lower` | Use C# collections where possible |
+| `--no-lower` | Keep all arrays and dictionaries as Godot collections |
+| `--no-infer-types` | Leave untyped code untyped; also turns on `--no-lower` |
 | `--rename-referenced` | Also rename members used by scenes and resources |
 | `--int32` | Write `int` as C# `int` instead of `long` |
 | `--force` | Write into a folder that is not empty |
 
 ### Types
 
-Use `--infer-types` for most projects. Without it, much of the untyped code becomes `Variant` values and calls to helper functions, which is harder to read.
+gd2cs works out the types of untyped code from how your whole project uses each value, including function calls, signals, and nodes in your scenes.
 
-gd2cs infers types from how your whole project uses each value, including function calls, signals, and nodes in your scenes.
+`--no-infer-types` turns this off. Much of the untyped code then becomes `Variant` values and calls to helper functions, which is harder to read and slower.
 
 ### Integers
 
@@ -69,9 +69,11 @@ A GDScript `int` is 64-bit, so gd2cs writes it as C# `long`. Calls into the engi
 
 ### Collections
 
-`--lower` replaces Godot arrays and dictionaries, including nested ones, with C# arrays, lists, dictionaries, or small generated types. It also turns on `--infer-types`.
+gd2cs replaces Godot arrays and dictionaries, including nested ones, with C# arrays, lists, dictionaries, or small generated types.
 
 A collection stays a Godot collection if it may reach the engine or code that gd2cs cannot follow. A warning explains why.
+
+`--no-lower` keeps them all as Godot collections. Code that uses many of them can then run several times slower than the original GDScript, because each access goes through the engine.
 
 ### Names
 
@@ -106,7 +108,7 @@ The command exits with status 0 on success, 1 if the conversion has errors, and 
 - Some built-in methods, mainly typed collection and `Callable` queries and locale-aware string rules, are run through GDScript. They behave the same but are slower, so avoid them in code that runs every frame. They appear as `Rt.Gd` calls in the C# output.
 - `Callable.create` works with objects only.
 - C# frees objects such as resources some time after their last use, not immediately. Code that relies on a `WeakRef` or an instance ID becoming invalid at once behaves differently.
-- Without `--lower`, code that uses many arrays and dictionaries can run several times slower than the original GDScript, because each access goes through the engine. Use `--lower` when speed matters, and check the `GD2CS005` warnings for collections it had to keep.
+- Arrays and dictionaries that stay Godot collections are slower than in GDScript. If converted code is slow, check its `GD2CS005` warnings.
 - Scripts that read your `.gd` files while running no longer find them.
 - Testing covers small sample projects, Godot's Dodge the Creeps demo, and the PoiBuilder editor plugin with its test suite. A successful build does not guarantee that your game behaves as it did before, so test it thoroughly.
 
