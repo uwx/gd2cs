@@ -41,6 +41,8 @@ struct Facts {
     rejected: Option<String>,
     elem: Ty,
     key: Ty,
+    /// Key and element types written in the source (`Array[T]`), which the values convert to.
+    declared: Option<(Ty, Ty)>,
     resizes: bool,
     iterated: bool,
     erases: bool,
@@ -49,11 +51,25 @@ struct Facts {
     used_keys: BTreeSet<String>,
     /// Keys of each dictionary literal, or length of each array literal.
     shapes: BTreeSet<Vec<String>>,
+    /// A method is called on an element, by name at run time.
+    element_called: bool,
+    /// Some literal is `{}`, which a record cannot tell from one with default values.
+    empty: bool,
     fields: BTreeMap<String, Ty>,
     /// Written after construction.
     mutated: bool,
     /// Uses that only a full collection supports.
     collection_use: bool,
+}
+
+impl Facts {
+    fn elem_ty(&self) -> Ty {
+        self.declared.as_ref().map(|d| &d.1).unwrap_or(&self.elem).clone()
+    }
+
+    fn key_ty(&self) -> Ty {
+        self.declared.as_ref().map(|d| &d.0).unwrap_or(&self.key).clone()
+    }
 }
 
 #[derive(Default)]
@@ -105,6 +121,13 @@ impl Graph {
         f.rejected = f.rejected.take().or(other.rejected);
         f.elem = syms.join(&f.elem, &other.elem);
         f.key = syms.join(&f.key, &other.key);
+        f.declared = match (f.declared.take(), other.declared) {
+            (Some(x), Some(y)) if x != y => {
+                f.rejected.get_or_insert_with(|| "is declared with different element types".into());
+                Some(x)
+            }
+            (x, y) => x.or(y),
+        };
         f.resizes |= other.resizes;
         f.iterated |= other.iterated;
         f.erases |= other.erases;
@@ -113,6 +136,8 @@ impl Graph {
         f.collection_use |= other.collection_use;
         f.used_keys.extend(other.used_keys);
         f.shapes.extend(other.shapes);
+        f.empty |= other.empty;
+        f.element_called |= other.element_called;
         for (k, t) in other.fields {
             let e = f.fields.entry(k).or_default();
             *e = syms.join(e, &t);
@@ -176,11 +201,8 @@ impl Walk<'_> {
         f.origin = Some((class, pos, name.to_string()));
         // A declared element type is a fact about the group.
         match ty {
-            Ty::Array(e) if !e.is_dynamic() => f.elem = (**e).clone(),
-            Ty::Dict(k, v) if !v.is_dynamic() => {
-                f.key = (**k).clone();
-                f.elem = (**v).clone();
-            }
+            Ty::Array(e) if !e.is_dynamic() => f.declared = Some((Ty::Unknown, (**e).clone())),
+            Ty::Dict(k, v) if !v.is_dynamic() => f.declared = Some(((**k).clone(), (**v).clone())),
             _ => {}
         }
         Some(n)
@@ -255,8 +277,8 @@ impl Walk<'_> {
             _ => {
                 let f = self.g.at(n);
                 let t = match key.and_then(|k| f.fields.get(k)) {
-                    Some(t) if f.dict => t.clone(),
-                    _ => f.elem.clone(),
+                    Some(t) if f.dict && f.declared.is_none() => t.clone(),
+                    _ => f.elem_ty(),
                 };
                 // While collecting, an unknown read must not count as `Variant`.
                 if t == Ty::Unknown && self.decided.is_some() { Ty::Variant } else { t }
@@ -316,6 +338,9 @@ impl Walk<'_> {
                         }
                         None => f.computed = true,
                     }
+                }
+                if pairs.is_empty() {
+                    self.g.at(n).empty = true;
                 }
                 if !shape.is_empty() {
                     shape.sort();
@@ -494,6 +519,10 @@ impl Walk<'_> {
             && !matches!(callee.res, Res::Member(..))
         {
             let name = name.clone();
+            let source = self.source_of(base);
+            if source != usize::MAX && callee.res == Res::None {
+                self.g.at(source).element_called = true;
+            }
             if let Some(n) = self.flow(base) {
                 return self.method(n, &name, args, &mut callee.res, ty);
             }
@@ -611,15 +640,16 @@ impl Walk<'_> {
             let template = match (&t, name) {
                 (Ty::Slice(_), "size") => "{recv}.Length".to_string(),
                 (Ty::Slice(_), "is_empty") => "({recv}.Length == 0)".into(),
-                (Ty::Slice(_), "has") => "(System.Array.IndexOf({recv}, {0}) >= 0)".into(),
-                (Ty::Slice(_), "find") => "System.Array.IndexOf({recv}, {0})".into(),
+                (Ty::Slice(_), "has") => "(System.Array.IndexOf<{elem}>({recv}, {0}) >= 0)".into(),
+                (Ty::Slice(_), "find") => "System.Array.IndexOf<{elem}>({recv}, {0})".into(),
                 (Ty::Slice(_), "sort") => "System.Array.Sort({recv})".into(),
                 (Ty::Slice(_), "reverse") => "System.Array.Reverse({recv})".into(),
                 (Ty::Slice(_), "duplicate") => "{recv}[..]".into(),
                 (Ty::List(_) | Ty::Map(..), "duplicate") => "new(({recv}))".into(),
                 (Ty::Map(..), "has") => "{recv}.ContainsKey({0})".into(),
-                (Ty::Map(..), "keys") => "{recv}.Keys".into(),
-                (Ty::Map(..), "values") => "{recv}.Values".into(),
+                // A copy, which the loop body may change the dictionary under.
+                (Ty::Map(..), "keys") => "Rt.ToList({recv}.Keys)".into(),
+                (Ty::Map(..), "values") => "Rt.ToList({recv}.Values)".into(),
                 (Ty::Map(..), "get") => "Rt.DictGet({recv}, {args})".into(),
                 _ => API.over(if dict { "Dictionary" } else { "Array" }, name).and_then(|o| o.clone()).unwrap_or_else(|| {
                     format!("{{recv}}.{}({{args}})", pascal(name))
@@ -629,8 +659,8 @@ impl Walk<'_> {
                 return result;
             }
             *res = Res::Template(template);
-            if matches!(name, "keys" | "values") {
-                *ty = Ty::Unknown;
+            if let (Ty::Map(k, v), "keys" | "values") = (&t, name) {
+                *ty = Ty::List(if name == "keys" { k.clone() } else { v.clone() });
             }
         }
         result
@@ -726,7 +756,7 @@ impl Walk<'_> {
                             None if self.decided.is_some() => None,
                             None => {
                                 let f = self.g.at(n);
-                                Some(if f.dict { f.key.clone() } else { f.elem.clone() })
+                                Some(if f.dict { f.key_ty() } else { f.elem_ty() })
                             }
                         };
                         if let Some(ty) = ty {
@@ -849,16 +879,22 @@ fn decide(f: &Facts, records: &mut Vec<Record>, taken: &mut BTreeSet<String>) ->
     if let Some(why) = &f.rejected {
         return Err(why.clone());
     }
+    let (key_ty, elem_ty) = (f.key_ty(), f.elem_ty());
     let nested = |t: &Ty| is_coll(t);
-    if nested(&f.elem) {
+    if matches!(elem_ty, Ty::Packed(_)) && f.element_called {
+        return Err("holds packed arrays that are changed in place".into());
+    }
+    if nested(&elem_ty) {
         return Err("holds other collections".into());
     }
     if f.dict {
         let record = f.shapes.len() == 1
+            && f.declared.is_none()
             && !f.computed
             && !f.collection_use
             && !f.iterated
             && !f.erases
+            && !f.empty
             && f.shapes.iter().flatten().all(|k| identifier(k))
             && f.used_keys.iter().all(|k| f.shapes.iter().any(|s| s.contains(k)));
         if record {
@@ -880,12 +916,12 @@ fn decide(f: &Facts, records: &mut Vec<Record>, taken: &mut BTreeSet<String>) ->
         if f.iterated && f.erases {
             return Err("is iterated and erased from, so insertion order matters".into());
         }
-        if f.key.is_dynamic() || f.elem.is_dynamic() || f.elem == Ty::Null {
+        if key_ty.is_dynamic() || elem_ty.is_dynamic() || elem_ty == Ty::Null {
             return Err("has mixed or unknown key or value types".into());
         }
-        return Ok(Ty::Map(Box::new(f.key.clone()), Box::new(f.elem.clone())));
+        return Ok(Ty::Map(Box::new(key_ty), Box::new(elem_ty)));
     }
-    if f.elem == Ty::Variant {
+    if elem_ty == Ty::Variant {
         let fixed = f.shapes.len() == 1 && !f.resizes && !f.computed && !f.iterated && !f.collection_use;
         let len = f.shapes.iter().next().map_or(0, Vec::len);
         if fixed && len > 0 && f.used_keys.iter().all(|k| k.parse::<usize>().is_ok_and(|i| i < len)) {
@@ -903,16 +939,20 @@ fn decide(f: &Facts, records: &mut Vec<Record>, taken: &mut BTreeSet<String>) ->
         }
         return Err("has mixed element types".into());
     }
-    if f.elem == Ty::Unknown || f.elem == Ty::Null {
+    if elem_ty == Ty::Unknown || elem_ty == Ty::Null {
         return Err("has an unknown element type".into());
     }
-    let elem = Box::new(f.elem.clone());
+    let elem = Box::new(elem_ty);
     Ok(if f.resizes { Ty::List(elem) } else { Ty::Slice(elem) })
 }
 
 /// Rewrites declaration and expression types of every collection that can be lowered.
 pub fn lower(asts: &mut [Class], syms: &mut Symbols, paths: &[String], diags: &mut Diags) -> Vec<Record> {
     let mut taken: BTreeSet<String> = syms.classes.iter().map(|c| c.cs.clone()).collect();
+    // A generated type must not hide an engine type, a member or a reserved name.
+    taken.extend(API.sharp.types.keys().chain(API.sharp.enums.keys()).filter_map(|n| n.split(['.', '<']).next()).map(str::to_string));
+    taken.extend(syms.classes.iter().flat_map(|c| &c.members).map(|m| m.cs.clone()));
+    taken.extend(naming::RESERVED.iter().map(|n| n.to_string()));
     let mut walk = Walk {
         syms,
         g: Graph::default(),

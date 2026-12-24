@@ -11,6 +11,16 @@ pub struct Parsed {
 }
 
 pub fn parse(src: &str) -> Parsed {
+    let parsed = parse_source(src, &[]);
+    let Some(error) = parsed.error else { return parsed };
+    // The grammar rejects some valid code.
+    let repaired = super::repair::repair(src);
+    let retried = parse_source(&repaired.src, &repaired.rows);
+    if retried.error.is_none() { retried } else { Parsed { error: Some(error), ..retried } }
+}
+
+/// `rows` maps rows of `src` to rows of the original file; empty when they are the same.
+fn parse_source(src: &str, rows: &[u32]) -> Parsed {
     let mut parser = Parser::new();
     parser.set_language(&tree_sitter_gdscript::LANGUAGE.into()).expect("grammar version");
     let tree = parser.parse(src, None).expect("parser has a language");
@@ -18,7 +28,7 @@ pub fn parse(src: &str) -> Parsed {
     if let Some(n) = find_error(root) {
         return Parsed { class: Class::default(), error: Some(pos(n)) };
     }
-    let lw = Lower { src };
+    let lw = Lower { src, rows };
     let mut class = Class { pos: pos(root), ..Class::default() };
     lw.members(root, &mut class, true);
     Parsed { class, error: None }
@@ -47,6 +57,54 @@ fn named(n: Node) -> Vec<Node> {
 
 struct Lower<'a> {
     src: &'a str,
+    rows: &'a [u32],
+}
+
+/// An operator expression in source order.
+enum Token<'t> {
+    Operand(Expr),
+    Prefix(String, Pos),
+    Infix(String),
+    If,
+    Else,
+    Await(Pos),
+    /// Attribute, call or subscript applied to what precedes it.
+    Tail(Node<'t>),
+}
+
+/// Whether the grammar may have applied `n`'s tail to a whole operator expression.
+/// It parses `a - b.c.d` as `(a - b.c).d`.
+fn is_loose(n: Node) -> bool {
+    match n.kind() {
+        "binary_operator" | "unary_operator" | "conditional_expression" | "await_expression" => true,
+        "attribute" | "subscript" | "call" => named(n).first().is_some_and(|c| is_loose(*c)),
+        _ => false,
+    }
+}
+
+const TERNARY: u8 = 2;
+const NOT: u8 = 5;
+const SIGN: u8 = 14;
+const BIT_NOT: u8 = 15;
+const AWAIT: u8 = 18;
+
+/// Godot's operator precedence (`GDScriptParser::Precedence`).
+fn precedence(op: &str) -> u8 {
+    match op {
+        "as" => 1,
+        "or" => 3,
+        "and" => 4,
+        "in" | "not in" => 6,
+        "==" | "!=" | "<" | ">" | "<=" | ">=" => 7,
+        "|" => 8,
+        "^" => 9,
+        "&" => 10,
+        "<<" | ">>" => 11,
+        "+" | "-" => 12,
+        "**" => 16,
+        "is" | "is not" => 17,
+        _ => 13,
+    }
 }
 
 /// Comment bookkeeping for one statement list.
@@ -57,6 +115,14 @@ struct Pending {
 }
 
 impl Lower<'_> {
+    fn pos(&self, n: Node) -> Pos {
+        let mut p = pos(n);
+        if let Some(row) = self.rows.get(p.line as usize - 1) {
+            p.line = row + 1;
+        }
+        p
+    }
+
     fn text(&self, n: Node) -> &str {
         &self.src[n.byte_range()]
     }
@@ -128,10 +194,14 @@ impl Lower<'_> {
                     continue;
                 }
                 "pass_statement" => continue,
+                "region_start" | "region_end" => {
+                    pending.comments.push(format!(" {}", self.text(child).trim_start_matches('#').trim()));
+                    continue;
+                }
                 _ => {}
             }
             let mut member = Member {
-                pos: pos(child),
+                pos: self.pos(child),
                 annotations: std::mem::take(&mut anns),
                 comments: std::mem::take(&mut pending.comments),
                 trailing: None,
@@ -147,7 +217,7 @@ impl Lower<'_> {
         }
         if !pending.comments.is_empty() {
             class.members.push(Member {
-                pos: pos(node),
+                pos: self.pos(node),
                 annotations: Vec::new(),
                 comments: pending.comments,
                 trailing: None,
@@ -197,7 +267,7 @@ impl Lower<'_> {
                             .into_iter()
                             .map(|e| {
                                 let value = e.child_by_field_name("right").map(|v| self.expr(v));
-                                (self.field_text(e, "left"), value, pos(e))
+                                (self.field_text(e, "left"), value, self.pos(e))
                             })
                             .collect()
                     })
@@ -208,7 +278,7 @@ impl Lower<'_> {
                 let mut class = Class {
                     name: Some(self.field_text(n, "name")),
                     extends: n.child_by_field_name("extends").map(|e| self.extends(e)),
-                    pos: pos(n),
+                    pos: self.pos(n),
                     ..Class::default()
                 };
                 if let Some(b) = n.child_by_field_name("body") {
@@ -226,7 +296,7 @@ impl Lower<'_> {
     fn annotation(&self, n: Node) -> Annotation {
         let name = named(n).iter().find(|c| c.kind() == "identifier").map(|c| self.text(*c).to_string()).unwrap_or_default();
         let args = n.child_by_field_name("arguments").map(|a| self.list(a)).unwrap_or_default();
-        Annotation { name, args, pos: pos(n) }
+        Annotation { name, args, pos: self.pos(n) }
     }
 
     fn type_ref(&self, n: Node) -> TypeRef {
@@ -241,7 +311,7 @@ impl Lower<'_> {
     fn local_decl(&self, n: Node) -> (Local, Option<Expr>) {
         let annot = n.child_by_field_name("type").map(|t| self.type_ref(t));
         let value = n.child_by_field_name("value").map(|v| self.expr(v));
-        (Local::new(self.field_text(n, "name"), pos(n), annot), value)
+        (Local::new(self.field_text(n, "name"), self.pos(n), annot), value)
     }
 
     fn var_decl(&self, n: Node) -> VarDecl {
@@ -283,7 +353,7 @@ impl Lower<'_> {
             .into_iter()
             .map(|p| {
                 if p.kind() == "identifier" {
-                    return Param { local: Local::new(self.text(p).to_string(), pos(p), None), default: None };
+                    return Param { local: Local::new(self.text(p).to_string(), self.pos(p), None), default: None };
                 }
                 let kids = named(p);
                 let name = kids.iter().find(|c| c.kind() == "identifier").map(|c| self.text(*c)).unwrap_or("");
@@ -294,7 +364,7 @@ impl Lower<'_> {
                     name = self.text(p).trim_start_matches('.').split(':').next().unwrap_or("").trim().to_string();
                     annot = Some(TypeRef::Named("Array".into(), Vec::new()));
                 }
-                Param { local: Local::new(name, pos(p), annot), default }
+                Param { local: Local::new(name, self.pos(p), annot), default }
             })
             .collect()
     }
@@ -307,7 +377,7 @@ impl Lower<'_> {
         }
         Func {
             name,
-            pos: pos(n),
+            pos: self.pos(n),
             params: n.child_by_field_name("parameters").map(|p| self.params(p)).unwrap_or_default(),
             ret: n.child_by_field_name("return_type").map(|t| self.type_ref(t)),
             body: n.child_by_field_name("body").map(|b| self.block(b)).unwrap_or_default(),
@@ -341,7 +411,7 @@ impl Lower<'_> {
             }
         }
         if !pending.comments.is_empty() {
-            out.push(Stmt { pos: pos(n), kind: StmtKind::Comment, comments: pending.comments, trailing: None });
+            out.push(Stmt { pos: self.pos(n), kind: StmtKind::Comment, comments: pending.comments, trailing: None });
         }
         out
     }
@@ -350,7 +420,7 @@ impl Lower<'_> {
         let body = |n: Node| n.child_by_field_name("body").map(|b| self.block(b)).unwrap_or_default();
         let cond = |n: Node, f: &str| match n.child_by_field_name(f) {
             Some(c) => self.expr(c),
-            None => Expr::new(pos(n), ExprKind::Null),
+            None => Expr::new(self.pos(n), ExprKind::Null),
         };
         let kind = match n.kind() {
             "expression_statement" => match named(n).first() {
@@ -390,7 +460,7 @@ impl Lower<'_> {
             }
             "for_statement" => {
                 let annot = n.child_by_field_name("type").map(|t| self.type_ref(t));
-                let var = n.child_by_field_name("left").map(pos).unwrap_or_else(|| pos(n));
+                let var = n.child_by_field_name("left").map(|c| self.pos(c)).unwrap_or_else(|| self.pos(n));
                 StmtKind::For(Local::new(self.field_text(n, "left"), var, annot), cond(n, "right"), body(n))
             }
             "while_statement" => StmtKind::While(cond(n, "condition"), body(n)),
@@ -423,19 +493,134 @@ impl Lower<'_> {
                 StmtKind::Unsupported(m, s)
             }
         };
-        Stmt { pos: pos(n), kind, comments: Vec::new(), trailing: None }
+        Stmt { pos: self.pos(n), kind, comments: Vec::new(), trailing: None }
     }
 
     fn list(&self, n: Node) -> Vec<Expr> {
         named(n).into_iter().map(|c| self.expr(c)).collect()
     }
 
-    fn expr(&self, n: Node) -> Expr {
-        let p = pos(n);
-        let field = |f: &str| match n.child_by_field_name(f) {
-            Some(c) => Box::new(self.expr(c)),
-            None => Box::new(Expr::new(p, ExprKind::Null)),
+    fn flatten<'t>(&self, n: Node<'t>, out: &mut Vec<Token<'t>>) {
+        let kids = named(n);
+        match n.kind() {
+            "binary_operator" => {
+                let mut c = n.walk();
+                let op: Vec<&str> = n.children_by_field_name("op", &mut c).map(|o| self.text(o)).collect();
+                let op = op.join(" ").split_whitespace().collect::<Vec<_>>().join(" ");
+                n.child_by_field_name("left").iter().for_each(|l| self.flatten(*l, out));
+                out.push(Token::Infix(match op.as_str() {
+                    "&&" => "and".into(),
+                    "||" => "or".into(),
+                    _ => op,
+                }));
+                n.child_by_field_name("right").iter().for_each(|r| self.flatten(*r, out));
+            }
+            "unary_operator" => {
+                let op = n.child(0).map(|c| self.text(c)).unwrap_or("");
+                out.push(Token::Prefix(if op == "!" { "not".into() } else { op.into() }, self.pos(n)));
+                kids.iter().for_each(|k| self.flatten(*k, out));
+            }
+            "conditional_expression" => {
+                for (i, k) in kids.iter().enumerate() {
+                    match i {
+                        1 => out.push(Token::If),
+                        2 => out.push(Token::Else),
+                        _ => {}
+                    }
+                    self.flatten(*k, out);
+                }
+            }
+            "await_expression" => {
+                out.push(Token::Await(self.pos(n)));
+                kids.iter().for_each(|k| self.flatten(*k, out));
+            }
+            "attribute" if is_loose(n) => {
+                self.flatten(kids[0], out);
+                out.extend(kids[1..].iter().map(|k| Token::Tail(*k)));
+            }
+            "subscript" | "call" if is_loose(n) => {
+                self.flatten(kids[0], out);
+                out.push(Token::Tail(n));
+            }
+            _ => out.push(Token::Operand(self.expr(n))),
+        }
+    }
+
+    /// Precedence climbing over `tokens`, which is in reverse source order.
+    fn climb(&self, tokens: &mut Vec<Token>, min: u8) -> Expr {
+        let mut left = match tokens.pop() {
+            Some(Token::Operand(e)) => e,
+            Some(Token::Prefix(op, p)) => {
+                let bind = match op.as_str() {
+                    "not" => NOT,
+                    "~" => BIT_NOT,
+                    _ => SIGN,
+                };
+                Expr::new(p, ExprKind::Unary(op, Box::new(self.climb(tokens, bind))))
+            }
+            Some(Token::Await(p)) => Expr::new(p, ExprKind::Await(Box::new(self.climb(tokens, AWAIT)))),
+            _ => Expr::new(Pos::default(), ExprKind::Null),
         };
+        loop {
+            let p = left.pos;
+            left = match tokens.last() {
+                Some(Token::Tail(n)) => {
+                    let n = *n;
+                    tokens.pop();
+                    self.tail(left, n)
+                }
+                Some(Token::Infix(op)) if precedence(op) >= min => {
+                    let op = op.clone();
+                    tokens.pop();
+                    // The right side of these is a type.
+                    let bind = if matches!(op.as_str(), "as" | "is" | "is not") { u8::MAX } else { precedence(&op) + 1 };
+                    let right = self.climb(tokens, bind);
+                    Expr::new(p, ExprKind::Binary(Box::new(left), op, Box::new(right)))
+                }
+                Some(Token::If) if TERNARY >= min => {
+                    tokens.pop();
+                    let cond = self.climb(tokens, TERNARY);
+                    tokens.pop();
+                    let other = self.climb(tokens, TERNARY);
+                    Expr::new(p, ExprKind::Cond(Box::new(left), Box::new(cond), Box::new(other)))
+                }
+                _ => return left,
+            };
+        }
+    }
+
+    /// `n` applied to `base`: a part of an `attribute`, or a whole `call` or `subscript`.
+    fn tail(&self, base: Expr, n: Node) -> Expr {
+        let p = self.pos(n);
+        let name = || named(n).iter().find(|c| c.kind() == "identifier").map(|c| self.text(*c).to_string()).unwrap_or_default();
+        let args = n.child_by_field_name("arguments").map(|a| self.list(a)).unwrap_or_default();
+        let index = |base: Expr, args: Vec<Expr>| {
+            let idx = args.into_iter().next().unwrap_or_else(|| Expr::new(p, ExprKind::Null));
+            Expr::new(p, ExprKind::Index(Box::new(base), Box::new(idx)))
+        };
+        match n.kind() {
+            "attribute_call" => {
+                if matches!(&base.kind, ExprKind::Ident(s) if s == "super") {
+                    return Expr::new(p, ExprKind::Super(name(), args));
+                }
+                let f = Expr::new(p, ExprKind::Attr(Box::new(base), name()));
+                Expr::new(p, ExprKind::Call(Box::new(f), args))
+            }
+            "attribute_subscript" => index(Expr::new(p, ExprKind::Attr(Box::new(base), name())), args),
+            "subscript" => index(base, args),
+            "call" => Expr::new(p, ExprKind::Call(Box::new(base), args)),
+            _ => Expr::new(p, ExprKind::Attr(Box::new(base), self.text(n).to_string())),
+        }
+    }
+
+    fn expr(&self, n: Node) -> Expr {
+        if is_loose(n) {
+            let mut tokens = Vec::new();
+            self.flatten(n, &mut tokens);
+            tokens.reverse();
+            return self.climb(&mut tokens, 0);
+        }
+        let p = self.pos(n);
         let first = || match named(n).first() {
             Some(c) => self.expr(*c),
             None => Expr::new(p, ExprKind::Null),
@@ -474,9 +659,9 @@ impl Lower<'_> {
                         }
                         pairs.push((key, self.expr(v)));
                     } else if c.kind() == "pattern_open_ending" {
-                        pairs.push((Expr::new(pos(c), ExprKind::OpenEnding), Expr::new(pos(c), ExprKind::OpenEnding)));
+                        pairs.push((Expr::new(self.pos(c), ExprKind::OpenEnding), Expr::new(self.pos(c), ExprKind::OpenEnding)));
                     } else {
-                        pairs.push((self.expr(c), Expr::new(pos(c), ExprKind::OpenEnding)));
+                        pairs.push((self.expr(c), Expr::new(self.pos(c), ExprKind::OpenEnding)));
                     }
                 }
                 ExprKind::Dict(pairs)
@@ -487,68 +672,12 @@ impl Lower<'_> {
                 ExprKind::Binding(Local::new(name, p, None))
             }
             "parenthesized_expression" => return first(),
-            "unary_operator" => {
-                let op = n.child(0).map(|c| self.text(c)).unwrap_or("");
-                let op = if op == "!" { "not" } else { op };
-                ExprKind::Unary(op.to_string(), Box::new(first()))
-            }
-            "binary_operator" => {
-                let mut c = n.walk();
-                let op: Vec<&str> = n.children_by_field_name("op", &mut c).map(|o| self.text(o)).collect();
-                let op = match op.join(" ").split_whitespace().collect::<Vec<_>>().join(" ").as_str() {
-                    "&&" => "and".to_string(),
-                    "||" => "or".to_string(),
-                    o => o.to_string(),
-                };
-                ExprKind::Binary(field("left"), op, field("right"))
-            }
-            "conditional_expression" => {
-                let k = named(n);
-                if k.len() == 3 {
-                    ExprKind::Cond(Box::new(self.expr(k[0])), Box::new(self.expr(k[1])), Box::new(self.expr(k[2])))
-                } else {
-                    ExprKind::Null
-                }
-            }
-            "await_expression" => ExprKind::Await(Box::new(first())),
             "attribute" => {
                 let kids = named(n);
-                let mut iter = kids.into_iter();
-                let Some(head) = iter.next() else { return Expr::new(p, ExprKind::Null) };
-                let mut acc = self.expr(head);
-                for part in iter {
-                    let pp = pos(part);
-                    let name_of = |part: Node| {
-                        named(part).iter().find(|c| c.kind() == "identifier").map(|c| self.text(*c).to_string()).unwrap_or_default()
-                    };
-                    let args = part.child_by_field_name("arguments");
-                    acc = match part.kind() {
-                        "attribute_call" => {
-                            let name = name_of(part);
-                            let args = args.map(|a| self.list(a)).unwrap_or_default();
-                            if matches!(&acc.kind, ExprKind::Ident(s) if s == "super") {
-                                Expr::new(pp, ExprKind::Super(name, args))
-                            } else {
-                                let f = Expr::new(pp, ExprKind::Attr(Box::new(acc), name));
-                                Expr::new(pp, ExprKind::Call(Box::new(f), args))
-                            }
-                        }
-                        "attribute_subscript" => {
-                            let f = Expr::new(pp, ExprKind::Attr(Box::new(acc), name_of(part)));
-                            let idx = args.and_then(|a| self.list(a).into_iter().next());
-                            let idx = idx.unwrap_or_else(|| Expr::new(pp, ExprKind::Null));
-                            Expr::new(pp, ExprKind::Index(Box::new(f), Box::new(idx)))
-                        }
-                        _ => Expr::new(pp, ExprKind::Attr(Box::new(acc), self.text(part).to_string())),
-                    };
-                }
-                return acc;
+                let Some((head, parts)) = kids.split_first() else { return Expr::new(p, ExprKind::Null) };
+                return parts.iter().fold(self.expr(*head), |base, part| self.tail(base, *part));
             }
-            "subscript" => {
-                let base = first();
-                let idx = n.child_by_field_name("arguments").and_then(|a| self.list(a).into_iter().next());
-                ExprKind::Index(Box::new(base), Box::new(idx.unwrap_or_else(|| Expr::new(p, ExprKind::Null))))
-            }
+            "subscript" => return self.tail(first(), n),
             "call" => {
                 let f = first();
                 let args = n.child_by_field_name("arguments").map(|a| self.list(a)).unwrap_or_default();

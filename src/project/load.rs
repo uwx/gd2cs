@@ -39,6 +39,8 @@ pub struct Project {
     pub asts: Vec<Class>,
     pub syms: Symbols,
     pub refs: Vec<SceneRef>,
+    /// The binary scenes and resources that use scripts.
+    pub binaries: HashMap<String, super::binary::Binary>,
 }
 
 impl Project {
@@ -120,6 +122,7 @@ pub fn load(input: &Path, infer: bool, diags: &mut Diags) -> Result<Project> {
     autoloads(&mut p, &scenes)?;
     crate::sema::infer::declare_types(&p.asts, &mut p.syms, infer);
     link_scenes(&mut p, &scenes);
+    link_binaries(&mut p, &others, diags)?;
     for c in &mut p.syms.classes {
         for m in &mut c.members {
             if unparsed_words.contains(&m.name) || (p.single && !m.name.starts_with('_')) {
@@ -349,7 +352,7 @@ fn link_scenes(p: &mut Project, scenes: &HashMap<String, SceneFile>) {
             }
         }
         for s in &file.sections {
-            if s.kind == "resource"
+            if matches!(s.kind.as_str(), "resource" | "sub_resource")
                 && let Some(class) = file.resource(s.prop("script")).and_then(|r| p.syms.paths.get(r)).copied()
             {
                 for (line, prop, _) in &s.props {
@@ -389,6 +392,35 @@ fn link_scenes(p: &mut Project, scenes: &HashMap<String, SceneFile>) {
             }
         }
     }
+}
+
+/// Keeps the names that binary scenes and resources use.
+fn link_binaries(p: &mut Project, files: &[String], diags: &mut Diags) -> Result<()> {
+    for rel in files.iter().filter(|f| f.ends_with(".scn") || f.ends_with(".res")) {
+        let bytes = std::fs::read(p.root.join(rel)).with_context(|| format!("reading {rel}"))?;
+        let Some(data) = super::binary::Binary::read(&bytes) else {
+            diags.warn(rel, Pos { line: 1, col: 1 }, "GD2CS006", "cannot read this file; the scripts and members it uses may have been renamed".into());
+            continue;
+        };
+        let names = data.names();
+        if names.paths.iter().any(|n| p.syms.paths.contains_key(n)) {
+            p.binaries.insert(rel.clone(), data);
+        }
+        for path in names.paths {
+            let Some(mut class) = p.syms.paths.get(&path).copied() else { continue };
+            for _ in 0..=p.syms.classes.len() {
+                for m in p.syms.classes[class].members.iter_mut().filter(|m| names.identifiers.contains(&m.name)) {
+                    m.external = true;
+                    m.pinned = true;
+                }
+                match p.syms.script_base(class) {
+                    Some(b) => class = b,
+                    None => break,
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn connection(p: &mut Project, scenes: &HashMap<String, SceneFile>, key: &str, s: &Section) {

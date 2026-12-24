@@ -11,10 +11,16 @@ use crate::syntax::strings::encode;
 
 /// Whether `code` binds tighter than any operator around it.
 fn is_primary(code: &str) -> bool {
+    if let Some(rest) = code.strip_prefix("new ") {
+        // An initializer (`new X { .. }`) belongs to the expression.
+        return is_primary(&rest.replacen(" {", "{", 1));
+    }
     let mut depth = 0i32;
     let mut in_str = false;
     let mut escaped = false;
+    let mut previous = ' ';
     for c in code.chars() {
+        let before = std::mem::replace(&mut previous, c);
         if in_str {
             match c {
                 _ if escaped => escaped = false,
@@ -26,13 +32,40 @@ fn is_primary(code: &str) -> bool {
         }
         match c {
             '"' => in_str = true,
-            '(' | '[' | '{' | '<' => depth += 1,
-            ')' | ']' | '}' | '>' => depth -= 1,
-            ' ' if depth <= 0 && !code.starts_with("new ") => return false,
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth -= 1,
+            // Type arguments, not operators or `=>`.
+            '<' if before.is_alphanumeric() => depth += 1,
+            '>' if !matches!(before, ' ' | '=') => depth -= 1,
+            ' ' if depth <= 0 => return false,
             _ => {}
         }
     }
     !code.starts_with(['(', '-', '!', '~']) || (code.starts_with('(') && wraps(code))
+}
+
+/// Whether `code` is a call, which C# allows as a statement.
+pub fn is_invocation(code: &str) -> bool {
+    let callee = match code.strip_prefix("await ") {
+        Some(c) => return !c.is_empty(),
+        None => code,
+    };
+    if !callee.ends_with(')') || !is_primary(callee) && !callee.starts_with('(') {
+        return false;
+    }
+    let Some(rest) = callee.strip_prefix('(') else { return true };
+    let mut depth = 1;
+    for (i, c) in rest.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            _ => {}
+        }
+        if depth == 0 {
+            return rest[i + 1..].starts_with('.') && is_primary(&format!("x{}", &rest[i + 1..]));
+        }
+    }
+    false
 }
 
 /// `(...)` spanning the whole string.
@@ -125,8 +158,44 @@ impl Emitter<'_> {
             (ExprKind::Lambda(_), _) => return self.expr(e),
             _ => {}
         }
+        if let Ty::Meta(t) = &e.ty {
+            return self.class_value(e, t, to);
+        }
         let code = self.expr(e);
-        self.coerce(code, &e.ty, to)
+        // Unsigned engine properties do not convert implicitly.
+        match (self.cs_member_type(e), to) {
+            (Some("uint"), Ty::Int) | (Some("ulong"), Ty::Int | Ty::Long) if matches!(e.kind, ExprKind::Ident(_) | ExprKind::Attr(..)) => {
+                format!("({}){}", self.type_name(to), paren(code))
+            }
+            _ => self.coerce(code, &e.ty, to),
+        }
+    }
+
+    /// A type name used as a value.
+    fn class_value(&mut self, e: &Expr, t: &Ty, to: &Ty) -> String {
+        match t {
+            Ty::Script(_) => {
+                let tn = self.type_name(t);
+                let code = self.rt(format!("Script<{tn}>()"));
+                self.coerce(code, &Ty::Engine("Script".into()), to)
+            }
+            Ty::Engine(c) if API.is_singleton(API.gd_name(c)) => format!("{c}.Singleton"),
+            Ty::Engine(c) => {
+                let code = self.rt(format!("Native({})", encode(API.gd_name(c))));
+                self.coerce(code, &Ty::Variant, to)
+            }
+            Ty::Enum(en) => match en.strip_prefix('#').and_then(|r| r.split_once(':')) {
+                Some((c, n)) => self.enum_dictionary(c.parse().expect("class id"), n),
+                None => {
+                    self.diags.error(self.path, e.pos, "GD2CS002", "engine enum used as a value".into());
+                    "default".into()
+                }
+            },
+            _ => {
+                self.diags.error(self.path, e.pos, "GD2CS002", "built-in type used as a value".into());
+                "default".into()
+            }
+        }
     }
 
     pub fn coerce(&mut self, code: String, from: &Ty, to: &Ty) -> String {
@@ -138,13 +207,14 @@ impl Emitter<'_> {
             (Null, Variant) => "default(Variant)".into(),
             (Null, _) => "default".into(),
             (Enum(_), Variant) => format!("(int){}", paren(code)),
-            (Meta(_) | List(_) | Slice(_) | Map(..) | Record(_), Variant) => code,
+            (List(_) | Slice(_), Variant) => self.rt(format!("ToArray({code})")),
             (_, Variant) => code,
             (Variant | Unknown, Bool | Int | Long | Float | String | StringName | NodePath | Builtin(_)) => {
                 format!("({}){}", self.type_name(to), paren(code))
             }
             (Variant | Unknown, Enum(_)) => format!("({})(int){}", self.type_name(to), paren(code)),
             (Variant | Unknown, _) => format!("{}.As<{}>()", paren(code), self.type_name(to)),
+            (Enum(_), Enum(_)) => format!("({}){}", self.type_name(to), paren(code)),
             (Float | Long | Enum(_), Int) | (Float | Enum(_), Long) => format!("({}){}", self.type_name(to), paren(code)),
             (Int | Long | Float, Enum(_)) => format!("({}){}", self.type_name(to), paren(code)),
             (Int | Long | Float, Bool) => format!("{} != 0", paren(code)),
@@ -161,14 +231,22 @@ impl Emitter<'_> {
             }
             (Array(a), Array(b)) if !a.is_dynamic() && b.is_dynamic() => format!("(Godot.Collections.Array){}", paren(code)),
             (Array(a), Array(_)) if a.is_dynamic() => format!("new {}({code})", self.type_name(to)),
+            (Array(a), Array(b)) if self.type_name(a) != self.type_name(b) => {
+                format!("new {}((Godot.Collections.Array){})", self.type_name(to), paren(code))
+            }
             (Dict(k, _), Dict(k2, _)) if !k.is_dynamic() && k2.is_dynamic() => format!("(Godot.Collections.Dictionary){}", paren(code)),
             (Dict(k, _), Dict(..)) if k.is_dynamic() => format!("new {}({code})", self.type_name(to)),
+            (List(_), Slice(_) | Packed(_)) => format!("{}.ToArray()", paren(code)),
+            (List(_) | Slice(_), Array(_)) => {
+                let array = self.rt(format!("ToArray({code})"));
+                self.coerce(array, &Ty::untyped_array(), to)
+            }
             (Packed(_), Array(_)) => format!("Variant.From({code}).AsGodotArray()"),
             (Array(_), Packed(_)) => {
                 let t = self.type_name(to);
                 format!("Variant.From({code}).As<{t}>()")
             }
-            (_, Builtin(b)) if b == "byte" || b == "double" => format!("({b}){}", paren(code)),
+            (_, Builtin(b)) if matches!(b.as_str(), "byte" | "double" | "float" | "uint" | "ulong") => format!("({b}){}", paren(code)),
             (Builtin(a), Builtin(b)) if a != b => format!("({b}){}", paren(code)),
             _ => code,
         }
@@ -306,7 +384,8 @@ impl Emitter<'_> {
                     let f = if op == "-" { "Neg" } else if op == "~" { "BitNot" } else { return code };
                     return self.rt(format!("{f}({code})"));
                 }
-                format!("{op}{}", paren(code))
+                let cast = if matches!(x.ty, Ty::Enum(_)) { "(int)" } else { "" };
+                format!("{op}{cast}{}", paren(code))
             }
             ExprKind::Binary(a, op, b) => self.binary(e, a, op, b),
             ExprKind::Cond(a, c, b) => {
@@ -354,7 +433,7 @@ impl Emitter<'_> {
         let syms = self.syms;
         let Some(sym) = syms.classes[c].get(name) else { return escape(name) };
         let cs = if c == self.class && recv.is_none() && self.accessor_of.as_deref() == Some(name) {
-            format!("_{}Backing", naming::camel(&sym.cs))
+            super::csharp::backing(&sym.cs)
         } else {
             escape(&sym.cs)
         };
@@ -422,7 +501,7 @@ impl Emitter<'_> {
             let ty = self.type_name(&Ty::Enum(self.syms.enum_name(c, en)));
             return format!("{ty}.{}", enum_value_cs(value));
         }
-        cs.to_string()
+        self.engine_name(cs)
     }
 
     fn enum_dictionary(&mut self, c: usize, en: &str) -> String {
@@ -448,6 +527,20 @@ impl Emitter<'_> {
                 let code = self.expr(base);
                 paren(code)
             }
+        }
+    }
+
+    /// The object a signal belongs to; singletons are static classes in C#.
+    fn signal_owner(&mut self, signal: &Expr) -> String {
+        match &signal.kind {
+            ExprKind::Attr(o, _) => match &o.ty {
+                Ty::Meta(t) => match &**t {
+                    Ty::Engine(c) => format!("{c}.Singleton"),
+                    _ => self.receiver(o),
+                },
+                _ => self.receiver(o),
+            },
+            _ => "this".into(),
         }
     }
 
@@ -535,6 +628,7 @@ impl Emitter<'_> {
                 format!("{recv}[{i}]")
             }
             _ => {
+                let recv = if matches!(base.ty, Ty::Meta(_)) { self.value(base, &Ty::Variant) } else { recv };
                 let i = self.value(idx, &Ty::Variant);
                 self.rt(format!("Index({recv}, {i})"))
             }
@@ -601,7 +695,8 @@ impl Emitter<'_> {
                     Ty::Slice(t) | Ty::Packed(t) => {
                         let t = (**t).clone();
                         let needle = self.value(a, &t);
-                        format!("(System.Array.IndexOf({}, {needle}) >= 0)", self.receiver(b))
+                        let elem = if matches!(b.ty, Ty::Packed(_)) { String::new() } else { format!("<{}>", self.type_name(&t)) };
+                        format!("(System.Array.IndexOf{elem}({}, {needle}) >= 0)", self.receiver(b))
                     }
                     _ => {
                         let hay = self.value(b, &Ty::Variant);
@@ -614,10 +709,13 @@ impl Emitter<'_> {
         }
         if op == "%" && a.ty == Ty::String {
             let fmt = self.expr(a);
-            let args = match &b.kind {
-                ExprKind::Array(items) => items.iter().map(|i| self.value(i, &Ty::Variant)).collect::<Vec<_>>().join(", "),
-                _ => self.value(b, &Ty::Variant),
+            let ExprKind::Array(items) = &b.kind else {
+                let arg = self.value(b, &Ty::Variant);
+                // An array holds the arguments; anything else is the only one.
+                let f = if matches!(b.ty, Ty::Array(_)) || b.ty.is_dynamic() { "FormatWith" } else { "Format" };
+                return self.rt(format!("{f}({fmt}, {arg})"));
             };
+            let args = items.iter().map(|i| self.value(i, &Ty::Variant)).collect::<Vec<_>>().join(", ");
             return self.rt(format!("Format({fmt}, {args})"));
         }
         let equality = op == "==" || op == "!=";
@@ -628,6 +726,13 @@ impl Emitter<'_> {
             let r = self.value(b, &Ty::Variant);
             let not = if op == "==" { "" } else { "!" };
             let call = self.rt(format!("Eq({l}, {r})"));
+            return format!("{not}{call}");
+        }
+        if equality && matches!((&a.ty, &b.ty), (Ty::Packed(_) | Ty::Slice(_), Ty::Packed(_) | Ty::Slice(_))) {
+            let l = self.expr(a);
+            let r = self.value(b, &a.ty);
+            let not = if op == "==" { "" } else { "!" };
+            let call = self.rt(format!("SameElements({l}, {r})"));
             return format!("{not}{call}");
         }
         if equality && null {
@@ -714,6 +819,10 @@ impl Emitter<'_> {
                 let code = self.value(arg, &Ty::Int);
                 format!("(uint){}", paren(code))
             }
+            Ty::Int if matches!(p, "byte" | "sbyte" | "short" | "ushort") => {
+                let code = self.value(arg, &Ty::Int);
+                format!("({p}){}", paren(code))
+            }
             Ty::Long if p == "ulong" => {
                 let code = self.value(arg, &Ty::Long);
                 format!("(ulong){}", paren(code))
@@ -728,7 +837,7 @@ impl Emitter<'_> {
 
     /// Call arguments, renaming literals that name a member of a script class.
     fn api_args(&mut self, method: &str, target: Option<usize>, args: &[Expr], params: &[String]) -> Vec<String> {
-        let variadic = params.last().filter(|p| p.ends_with("[]")).map(|_| params.len() - 1);
+        let variadic = params.last().filter(|p| *p == "Variant[]").map(|_| params.len() - 1);
         args.iter()
             .enumerate()
             .map(|(i, a)| {
@@ -759,10 +868,33 @@ impl Emitter<'_> {
         if awaited && s.coroutine && engine { format!("{}Async", s.cs) } else { escape(&s.cs) }
     }
 
+    /// `code`, or a temporary holding it when C# cannot pass `e` by `ref`.
+    fn variable(&mut self, e: &Expr, code: String) -> String {
+        let place = matches!(e.kind, ExprKind::Ident(_) | ExprKind::Attr(..) | ExprKind::Index(..));
+        if place && !self.is_copy(e) && code == self.expr(e) {
+            return code;
+        }
+        let tmp = self.temp("tmp");
+        self.line(&format!("var {tmp} = {code};"));
+        if place && code == self.expr(e) {
+            self.after.push(format!("{code} = {tmp};"));
+        }
+        tmp
+    }
+
     fn script_call(&mut self, c: usize, name: &str, recv: Option<String>, args: &[Expr], awaited: bool) -> String {
         let tys = self.param_types(c, name);
-        let args = self.args(args, &tys).join(", ");
         let syms = self.syms;
+        let refs: Vec<bool> = syms.classes[c].get(name).map(|s| s.params.iter().map(|p| p.by_ref).collect()).unwrap_or_default();
+        let args: Vec<String> = args
+            .iter()
+            .enumerate()
+            .map(|(i, a)| {
+                let code = self.value(a, tys.get(i).unwrap_or(&Ty::Variant));
+                if refs.get(i) == Some(&true) { format!("ref {}", self.variable(a, code)) } else { code }
+            })
+            .collect();
+        let args = args.join(", ");
         let Some(sym) = syms.classes[c].get(name) else { return format!("{}({args})", escape(name)) };
         if sym.kind != SymKind::Func {
             let target = self.member(c, name, recv.map(|r| (r, false)));
@@ -797,6 +929,10 @@ impl Emitter<'_> {
             }
             if matches!(base.ty, Ty::Record(_)) {
                 let code = self.receiver(base);
+                // Every literal of the group has the key, so the default is never used.
+                if let ("get", Ty::Record(r), Some(ExprKind::Str(k) | ExprKind::StrName(k))) = (name, &base.ty, args.first().map(|a| &a.kind)) {
+                    return format!("{code}.{}", self.records[*r].field(k));
+                }
                 self.diags.error(self.path, callee.pos, "GD2CS002", format!("`{name}` on a lowered record"));
                 return code;
             }
@@ -811,6 +947,7 @@ impl Emitter<'_> {
                 let recv = base.map(|b| self.receiver(b)).filter(|r| r != "this");
                 self.script_call(*c, n, recv, args, awaited)
             }
+            Res::Template(_) if name == "is_instance_of" && matches!(args, [_, t] if matches!(t.ty, Ty::Meta(_))) => self.binary(e, &args[0], "is", &args[1]),
             Res::Template(t) => {
                 let recv = base.map(|b| self.receiver(b)).unwrap_or_else(|| "this".into());
                 let elem = match base.map(|b| &b.ty) {
@@ -820,8 +957,9 @@ impl Emitter<'_> {
                 };
                 // The bridge takes `Variant`; C# helpers need the parameter types.
                 let params = match base {
-                    Some(b) if !t.starts_with("Rt.Gd") => API.builtin_params(builtin_class(&b.ty), name),
-                    _ => Vec::new(),
+                    _ if t.starts_with("Rt.Gd") => Vec::new(),
+                    Some(b) => API.builtin_params(builtin_class(&b.ty), name),
+                    None => API.utility_params(name),
                 };
                 // Which argument is an element of the collection; the others are indices or collections.
                 let element_at = match name {
@@ -833,14 +971,27 @@ impl Emitter<'_> {
                     .iter()
                     .enumerate()
                     .map(|(i, a)| match &elem {
+                        _ if let Some(Ty::Map(k, v)) = base.map(|b| &b.ty) => {
+                            let (k, v) = ((**k).clone(), (**v).clone());
+                            self.value(a, if i == 0 { &k } else { &v })
+                        }
+                        _ if matches!(name, "append_array" | "assign") && matches!(base, Some(b) if matches!(b.ty, Ty::Array(_) | Ty::List(_))) && !t.starts_with("Rt.") => {
+                            self.value(a, &base.map(|b| b.ty.clone()).unwrap_or_default())
+                        }
                         Some((t, packed)) if element_at == Some(i) && !t.is_dynamic() => self.element(a, t, *packed),
-                        _ if matches!(a.kind, ExprKind::Null) => "default".into(),
+                        _ if matches!(a.kind, ExprKind::Null) || matches!(a.ty, Ty::Enum(_) | Ty::Meta(_)) => match params.get(i) {
+                            Some(Ty::Long) if base.is_some() => self.value(a, &Ty::Int),
+                            Some(p) if !p.is_dynamic() => self.value(a, p),
+                            _ => self.value(a, &Ty::Variant),
+                        },
                         // These read all 64 bits of a GDScript `int`.
                         _ if a.ty.is_dynamic() && reads_long(name, i) => self.value(a, &Ty::Long),
-                        _ if params.get(i) == Some(&Ty::Long) && a.ty == Ty::Long && !reads_long(name, i) => self.value(a, &Ty::Int),
+                        // C# takes `int` where the methods of built-in types take a GDScript `int`.
+                        _ if base.is_some() && params.get(i) == Some(&Ty::Long) && a.ty == Ty::Long && !reads_long(name, i) => self.value(a, &Ty::Int),
                         _ => match params.get(i) {
-                            Some(Ty::Long) if a.ty.is_dynamic() => self.value(a, &Ty::Int),
+                            Some(Ty::Long) if a.ty.is_dynamic() && base.is_some() => self.value(a, &Ty::Int),
                             Some(p) if a.ty.is_dynamic() && !p.is_dynamic() => self.value(a, p),
+                            Some(p @ (Ty::Array(_) | Ty::Dict(..) | Ty::Packed(_))) if a.ty != *p => self.value(a, p),
                             _ => self.expr(a),
                         },
                     })
@@ -852,6 +1003,11 @@ impl Emitter<'_> {
                 // The bridge passes the value on with its own type.
                 let recv = match base.map(|b| &b.ty) {
                     Some(Ty::StringName) if !t.starts_with("Rt.Gd") => format!("((string){recv})"),
+                    // Most helpers take the untyped collections, which share their storage.
+                    Some(ty @ (Ty::Array(_) | Ty::Dict(..))) if untyped_helper(t) => {
+                        let untyped = if matches!(ty, Ty::Array(_)) { Ty::untyped_array() } else { Ty::untyped_dict() };
+                        self.coerce(recv, ty, &untyped)
+                    }
                     _ => recv,
                 };
                 let t = if t.contains("{as}") {
@@ -864,7 +1020,17 @@ impl Emitter<'_> {
                     t.clone()
                 };
                 let int = self.type_name(&Ty::script_int());
-                substitute(&t.replace("{int}", &int), &recv, &args)
+                let recv = match base {
+                    // `ref` needs a variable, which elements and properties are not.
+                    Some(b) if t.contains("ref {recv}") => self.variable(b, recv),
+                    _ => recv,
+                };
+                let elem = elem.map(|e| self.type_name(&e.0)).unwrap_or_default();
+                let code = substitute(&t.replace("{int}", &int).replace("{elem}", &elem), &recv, &args);
+                match &e.ty {
+                    Ty::Array(elem) if !elem.is_dynamic() && untyped_helper(&t) => self.coerce(code, &Ty::untyped_array(), &e.ty),
+                    _ => code,
+                }
             }
             Res::Api { cs, params, owner, .. } => {
                 let target = match base.map(|b| &b.ty) {
@@ -873,12 +1039,21 @@ impl Emitter<'_> {
                     None => Some(self.class),
                 };
                 let args = self.api_args(name, target, args, params).join(", ");
+                // Changing the script replaces the C# object of a Godot object.
+                if let (Some(b), "set_script") = (base, name)
+                    && b.ty.is_object()
+                    && (b.res == Res::Local || matches!(b.res, Res::Member(..)) && !self.is_copy(b))
+                {
+                    let recv = self.receiver(b);
+                    return format!("{recv} = {}", self.rt(format!("SetScript({recv}, {args})")));
+                }
                 let code = match base {
                     // `GD.` and `Mathf.` functions are stored qualified.
                     None => format!("{cs}({args})"),
                     Some(b) => {
                         let recv = match (&b.ty, owner) {
                             (Ty::Meta(t), Some(o)) if !matches!(**t, Ty::Script(_)) => o.clone(),
+                            (Ty::StringName, Some(o)) if o == "StringExtensions" => format!("((string){})", self.receiver(b)),
                             _ => self.receiver(b),
                         };
                         format!("{recv}.{cs}({args})")
@@ -888,6 +1063,7 @@ impl Emitter<'_> {
                 match generic {
                     Some(m) if m.ty == "T" => code.replacen(&format!("{cs}("), &format!("{cs}<{}>(", self.type_name(&e.ty)), 1),
                     Some(m) if matches!(m.ty.as_str(), "long" | "ulong" | "uint") && e.ty == Ty::Int => format!("(int){code}"),
+                    Some(m) if m.ty == "ulong" && e.ty == Ty::Long => format!("(long){code}"),
                     _ => code,
                 }
             }
@@ -907,7 +1083,7 @@ impl Emitter<'_> {
                 let mut argv: Vec<String> = self.api_args(name, target, args, &[]);
                 match base {
                     Some(b) => {
-                        let recv = self.receiver(b);
+                        let recv = if matches!(b.ty, Ty::Meta(_)) { self.value(b, &Ty::Variant) } else { self.receiver(b) };
                         argv.insert(0, encode(name));
                         let argv = argv.join(", ");
                         let code = if b.ty.is_object() {
@@ -946,15 +1122,16 @@ impl Emitter<'_> {
                 _ => format!("{}.{method}({})", paren(recv), args.join(", ")),
             };
         };
-        let object = match &signal.kind {
-            ExprKind::Attr(o, _) => self.receiver(o),
-            _ => "this".into(),
-        };
+        let object = self.signal_owner(signal);
         let prefix = if object == "this" { String::new() } else { format!("{object}.") };
         match method {
             "emit" => {
                 let mut all = vec![name];
-                all.extend(self.args(args, &tys));
+                for (i, a) in args.iter().enumerate() {
+                    let ty = tys.get(i).unwrap_or(&Ty::Variant);
+                    let v = self.value(a, ty);
+                    all.push(self.coerce(v, ty, &Ty::Variant));
+                }
                 format!("{prefix}EmitSignal({})", all.join(", "))
             }
             "connect" => {
@@ -1003,7 +1180,11 @@ impl Emitter<'_> {
         if let Some(f) = cs.strip_prefix("#fold:") {
             let ty = e.ty.clone();
             let mut argv: Vec<String> = args.iter().map(|a| self.value(a, &ty)).collect();
-            let f = if ty == Ty::Long { f.replace("Mathf", "System.Math") } else { f.to_string() };
+            let f = match ty {
+                Ty::Long => f.replace("Mathf", "System.Math"),
+                Ty::Variant | Ty::Unknown => self.rt(f.trim_start_matches("Mathf.").to_string()),
+                _ => f.to_string(),
+            };
             let mut code = argv.pop().unwrap_or_default();
             while let Some(a) = argv.pop() {
                 code = format!("{f}({a}, {code})");
@@ -1039,6 +1220,15 @@ impl Emitter<'_> {
             "convert" => {
                 let ty = e.ty.clone();
                 match (&ty, args) {
+                    (Ty::String, [a]) if matches!(a.ty, Ty::StringName | Ty::NodePath) => {
+                        let code = self.expr(a);
+                        format!("((string){})", paren(code))
+                    }
+                    // Without a cast, `float(a) / b` would divide integers.
+                    (Ty::Float, [a]) if matches!(a.ty, Ty::Int | Ty::Long | Ty::Enum(_)) && !matches!(a.kind, ExprKind::Int(_)) => {
+                        let code = self.expr(a);
+                        format!("((double){})", paren(code))
+                    }
                     (Ty::Int | Ty::Long | Ty::Float | Ty::Bool | Ty::String, [a]) => {
                         let code = self.value(a, &ty);
                         // `int()` truncates even when the source already is an int expression.
@@ -1056,11 +1246,13 @@ impl Emitter<'_> {
                         self.coerce(code, &a.ty, &ty)
                     }
                     (Ty::Builtin(b), _) => {
-                        if let [a] = args
-                            && matches!(a.ty, Ty::Builtin(_))
-                        {
-                            let code = self.expr(a);
-                            return format!("({b}){}", paren(code));
+                        if let [a] = args {
+                            // A cast between the float and integer variants, or from `Variant`.
+                            let root = |t: &str| t.trim_end_matches('I').to_string();
+                            if a.ty.is_dynamic() || matches!(&a.ty, Ty::Builtin(from) if root(from) == root(b)) {
+                                let code = self.expr(a);
+                                return self.coerce(code, &a.ty, &ty);
+                            }
                         }
                         // `Callable(self, "name")` follows the method's rename.
                         if b == "Callable"
@@ -1071,13 +1263,16 @@ impl Emitter<'_> {
                             let target = self.expr(object);
                             return format!("new Callable({target}, {})", encode(&sym.cs));
                         }
-                        let ints = b.ends_with('I');
+                        let tys: Vec<Ty> = args.iter().map(|a| a.ty.clone()).collect();
+                        let params = API.constructor_params(API.gd_builtin_name(b), &tys).unwrap_or_default();
                         let argv: Vec<String> = args
                             .iter()
-                            .map(|a| match a.ty {
-                                Ty::Float | Ty::Long if ints => self.value(a, &Ty::Int),
-                                Ty::Float if b != "Callable" => self.api_arg(a, "float"),
-                                _ => self.expr(a),
+                            .enumerate()
+                            .map(|(i, a)| match params.get(i) {
+                                Some(Ty::Float) => self.api_arg(a, "float"),
+                                Some(Ty::Long) => self.value(a, &Ty::Int),
+                                Some(p) => self.value(a, p),
+                                None => self.expr(a),
                             })
                             .collect();
                         format!("new {b}({})", argv.join(", "))
@@ -1195,17 +1390,11 @@ impl Emitter<'_> {
         let (object, name) = match &x.res {
             Res::Member(c, n) => {
                 let sym = self.syms.classes[*c].get(n).map(|s| s.cs.clone()).unwrap_or_default();
-                let object = match &x.kind {
-                    ExprKind::Attr(o, _) => self.receiver(o),
-                    _ => "this".into(),
-                };
+                let object = self.signal_owner(x);
                 (object, format!("{}.SignalName.{sym}", self.class_name(*c)))
             }
             Res::Api { cs, owner, .. } => {
-                let object = match &x.kind {
-                    ExprKind::Attr(o, _) => self.receiver(o),
-                    _ => "this".into(),
-                };
+                let object = self.signal_owner(x);
                 let owner = owner.as_deref().map(|o| self.api_owner(o)).unwrap_or_else(|| "GodotObject".into());
                 (object, format!("{owner}.SignalName.{cs}"))
             }
@@ -1235,7 +1424,18 @@ pub fn identity(builtin: &str) -> Option<&'static str> {
     })
 }
 
-fn fits_int(e: &Expr) -> bool {
+/// Whether `template` calls a helper that has no overload for typed collections.
+fn untyped_helper(template: &str) -> bool {
+    let Some(name) = template.strip_prefix("Rt.").and_then(|t| t.split('(').next()) else { return false };
+    if name.starts_with("Gd") {
+        return false;
+    }
+    let declaration = |l: &str| l.contains(&format!(" {name}<")) && (l.contains("Collections.Array<T") || l.contains("Collections.Dictionary<T"));
+    let takes_variant = |l: &str| l.contains(&format!(" {name}(Variant "));
+    !crate::RUNTIME.lines().any(|l| declaration(l) || takes_variant(l))
+}
+
+pub fn fits_int(e: &Expr) -> bool {
     matches!(&e.kind, ExprKind::Int(s) if parse_int(s).is_some_and(|v| i32::try_from(v).is_ok()))
 }
 

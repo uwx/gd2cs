@@ -1,7 +1,9 @@
 //! Writes the converted project.
 
 use super::load::{Project, walk};
+use crate::diag::Diags;
 use crate::sema::symbols::Symbols;
+use crate::syntax::ast::Pos;
 use anyhow::{Context, Result};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -103,8 +105,16 @@ const CSPROJ: &str = r#"<Project Sdk="Godot.NET.Sdk/4.7.2">
 </Project>
 "#;
 
+/// For projects that use editor classes. Godot leaves them out of exports, where GDScript only
+/// fails when such code runs; referencing them gives C# the same behaviour.
+const EDITOR_API: &str = r#"  <ItemGroup Condition="'$(Configuration)' != 'Debug'">
+    <PackageReference Include="GodotSharpEditor" Version="4.7.2" />
+  </ItemGroup>
+</Project>
+"#;
+
 /// `generated` maps source file index to its C#; `extra` are additional (path, content) files.
-pub fn write_project(project: &Project, out: &Path, generated: &HashMap<usize, String>, extra: &[(String, String)]) -> Result<()> {
+pub fn write_project(project: &Project, out: &Path, uses_editor: bool, generated: &HashMap<usize, String>, extra: &[(String, String)], diags: &mut Diags) -> Result<()> {
     let syms = &project.syms;
     // `res://old.gd` -> `res://New.cs`
     let mut moves: Vec<(String, String)> = Vec::new();
@@ -135,6 +145,15 @@ pub fn write_project(project: &Project, out: &Path, generated: &HashMap<usize, S
         }
         let from = project.root.join(&rel);
         let to = out.join(&rel);
+        if let Some(data) = project.binaries.get(&rel) {
+            let (data, failed) = data.with_paths(&moves);
+            for (old, new) in failed {
+                let message = format!("cannot replace `{old}` with the longer `{new}`; save this file as text first");
+                diags.error(&rel, Pos { line: 1, col: 1 }, "GD2CS002", message);
+            }
+            write(&to, data)?;
+            continue;
+        }
         let text_like = [".tscn", ".tres", ".godot", ".cfg"].iter().any(|e| rel.ends_with(e));
         if !text_like {
             if let Some(dir) = to.parent() {
@@ -152,6 +171,15 @@ pub fn write_project(project: &Project, out: &Path, generated: &HashMap<usize, S
         for (old, new) in &moves {
             text = text.replace(&format!("\"{old}\""), &format!("\"{new}\"")).replace(&format!("\"*{old}\""), &format!("\"*{new}\""));
         }
+        if rel.ends_with("plugin.cfg") {
+            // The entry point is relative to the file.
+            let dir = rel.rsplit_once('/').map(|d| format!("res://{}/", d.0)).unwrap_or_else(|| "res://".into());
+            for (old, new) in &moves {
+                if let (Some(old), Some(new)) = (old.strip_prefix(&dir), new.strip_prefix(&dir)) {
+                    text = text.replace(&format!("\"{old}\""), &format!("\"{new}\""));
+                }
+            }
+        }
         if rel == "project.godot" {
             assembly = assembly_name(&text);
             text = project_settings(text, &assembly);
@@ -159,7 +187,8 @@ pub fn write_project(project: &Project, out: &Path, generated: &HashMap<usize, S
         write(&to, text)?;
     }
     if !has_csproj {
-        write(&out.join(format!("{assembly}.csproj")), CSPROJ)?;
+        let csproj = if uses_editor { CSPROJ.replace("</Project>\n", EDITOR_API) } else { CSPROJ.to_string() };
+        write(&out.join(format!("{assembly}.csproj")), csproj)?;
         write(&out.join(format!("{assembly}.sln")), solution(&assembly))?;
     }
     Ok(())

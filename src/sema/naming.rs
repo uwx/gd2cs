@@ -16,6 +16,9 @@ const KEYWORDS: &[&str] = &[
     "uint", "ulong", "unchecked", "unsafe", "ushort", "using", "virtual", "void", "volatile", "while",
 ];
 
+pub const RESERVED: &[&str] =
+    &["Autoloads", "Callable", "GD", "Godot", "GodotObject", "Mathf", "NodePath", "Rt", "Signal", "StringName", "System", "Task", "Variant"];
+
 pub fn escape(name: &str) -> String {
     if KEYWORDS.contains(&name) { format!("@{name}") } else { name.to_string() }
 }
@@ -89,6 +92,14 @@ pub fn name_classes(asts: &[Class], syms: &mut Symbols, stems: &[(String, String
     }
 }
 
+/// Whether a method that keeps its name would collide with an accessor of property `name`.
+fn accessor_clash(syms: &Symbols, class: usize, name: &str, rename_referenced: bool) -> bool {
+    ["get_", "set_"].iter().any(|prefix| {
+        syms.find(class, &format!("{prefix}{name}"))
+            .is_some_and(|(_, s)| s.kind == SymKind::Func && (s.pinned || (s.external && !rename_referenced)))
+    })
+}
+
 pub fn name_members(syms: &mut Symbols, rename_referenced: bool, paths: &[String], diags: &mut Diags) {
     // Bases are named before their subclasses so that overrides copy them.
     let mut order: Vec<usize> = (0..syms.classes.len()).collect();
@@ -108,7 +119,9 @@ pub fn name_members(syms: &mut Symbols, rename_referenced: bool, paths: &[String
         let class_cs = syms.classes[c].cs.clone();
         let file = syms.classes[c].file;
         let engine = syms.engine_base(c).to_string();
-        let mut taken: HashSet<String> = HashSet::from([class_cs.clone()]);
+        // Members must not hide what generated code refers to.
+        let mut taken: HashSet<String> = RESERVED.iter().map(|s| s.to_string()).collect();
+        taken.insert(class_cs.clone());
         for i in 0..syms.classes[c].members.len() {
             let m = &syms.classes[c].members[i];
             if m.kind == SymKind::Class {
@@ -121,6 +134,7 @@ pub fn name_members(syms: &mut Symbols, rename_referenced: bool, paths: &[String
                 continue;
             }
             let inherited = m.overrides.then(|| syms.script_base(c).and_then(|b| syms.find(b, &m.name)).map(|(_, s)| s.cs.clone())).flatten();
+            let mut alias = None;
             let keep = m.pinned || (m.external && !rename_referenced);
             let name = if let Some(n) = inherited {
                 n
@@ -128,6 +142,12 @@ pub fn name_members(syms: &mut Symbols, rename_referenced: bool, paths: &[String
                 API.virtual_method(&engine, &m.name).map(|v| v.name.clone()).unwrap_or_else(|| m.name.clone())
             } else if m.name == "_init" {
                 class_cs.clone()
+            } else if keep && m.kind == SymKind::Var && accessor_clash(syms, c, &m.name, rename_referenced) {
+                // C# reserves `get_x` and `set_x` for the accessors of property `x`.
+                let gd = m.name.clone();
+                let name = unique(&pascal(&gd), |n| taken.contains(n) || API.declares(&engine, n));
+                alias = Some(gd);
+                name
             } else if keep {
                 diags.warn(&paths[file], m.pos, "GD2CS006", format!("`{}` keeps its name: it is referenced by a scene, resource, string or untyped access", m.name));
                 m.name.clone()
@@ -149,6 +169,7 @@ pub fn name_members(syms: &mut Symbols, rename_referenced: bool, paths: &[String
                 }
             }
             syms.classes[c].members[i].cs = name;
+            syms.classes[c].members[i].alias = alias;
         }
     }
 }
@@ -184,7 +205,23 @@ pub fn visit_func(func: &Func, f: &mut dyn FnMut(&Expr)) {
     visit_block(&func.body, f);
 }
 
-pub fn visit_block(b: &Block, f: &mut dyn FnMut(&Expr)) {
+/// Calls `f` on every statement, outermost first.
+pub fn visit_stmts(b: &[Stmt], f: &mut dyn FnMut(&Stmt)) {
+    for s in b {
+        f(s);
+        match &s.kind {
+            StmtKind::If(arms, other) => {
+                arms.iter().for_each(|a| visit_stmts(&a.1, f));
+                other.iter().for_each(|b| visit_stmts(b, f));
+            }
+            StmtKind::For(_, _, b) | StmtKind::While(_, b) => visit_stmts(b, f),
+            StmtKind::Match(_, arms) => arms.iter().for_each(|a| visit_stmts(&a.body, f)),
+            _ => {}
+        }
+    }
+}
+
+pub fn visit_block(b: &[Stmt], f: &mut dyn FnMut(&Expr)) {
     for s in b {
         match &s.kind {
             StmtKind::Expr(e) => visit_expr(e, f),

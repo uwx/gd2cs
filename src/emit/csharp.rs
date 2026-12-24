@@ -49,6 +49,8 @@ pub struct Emitter<'a> {
     /// Property whose accessor is being emitted: access goes to the backing field.
     pub accessor_of: Option<String>,
     pub uses_runtime: bool,
+    /// Lines to write after the current statement.
+    pub after: Vec<String>,
 }
 
 /// Name of a script enum member.
@@ -104,7 +106,34 @@ impl<'a> Emitter<'a> {
             name = format!("{}.{name}", escape(&self.syms.classes[o].cs));
             cur = self.syms.classes[o].outer;
         }
-        name
+        let first = name.split('.').next().unwrap_or("");
+        if self.is_shadowed(first) { format!("global::{name}") } else { name }
+    }
+
+    /// An engine type or static member, qualified if a script member hides it.
+    pub fn engine_name(&self, cs: &str) -> String {
+        let first = cs.split('.').next().unwrap_or("");
+        if cs.contains('(') || first == "this" || first == "base" || !self.is_shadowed(first) { cs.to_string() } else { format!("global::Godot.{cs}") }
+    }
+
+    /// Whether a value member visible here has the name of a top-level class.
+    fn is_shadowed(&self, class: &str) -> bool {
+        let mut outer = Some(self.class);
+        while let Some(o) = outer {
+            let mut cur = Some(o);
+            while let Some(c) = cur {
+                let c = &self.syms.classes[c];
+                if c.members.iter().any(|m| m.cs == class && m.kind != SymKind::Class && !matches!(m.ty, Ty::Meta(_)) || m.cs == class && m.kind == SymKind::Var) {
+                    return true;
+                }
+                cur = match c.base {
+                    Ty::Script(b) => Some(b),
+                    _ => None,
+                };
+            }
+            outer = self.syms.classes[o].outer;
+        }
+        false
     }
 
     pub fn type_name(&self, t: &Ty) -> String {
@@ -119,7 +148,7 @@ impl<'a> Emitter<'a> {
             Ty::StringName => "StringName".into(),
             Ty::NodePath => "NodePath".into(),
             Ty::Builtin(b) => b.clone(),
-            Ty::Engine(e) => e.clone(),
+            Ty::Engine(e) => self.engine_name(e),
             Ty::Script(c) => self.class_name(*c),
             Ty::Enum(e) => match e.strip_prefix('#').and_then(|r| r.split_once(':')) {
                 Some((c, n)) => {
@@ -127,7 +156,7 @@ impl<'a> Emitter<'a> {
                     let cs = self.syms.classes[c].get(n).map(|s| s.cs.clone()).unwrap_or_else(|| n.into());
                     format!("{}.{}", self.class_name(c), escape(&cs))
                 }
-                None => e.clone(),
+                None => self.engine_name(e),
             },
             Ty::Array(e) if **e == Ty::Variant || **e == Ty::Unknown => "Godot.Collections.Array".into(),
             Ty::Array(e) => format!("Godot.Collections.Array<{}>", self.generic_arg(e)),
@@ -291,6 +320,17 @@ impl<'a> Emitter<'a> {
             self.field_inits(&ctor_inits);
             self.close();
         }
+        for (gd, header) in [("_get", "public override Variant _Get(StringName property)"), ("_set", "public override bool _Set(StringName property, Variant value)")] {
+            if self.aliases().is_empty() || self.syms.classes[id].get(gd).is_some() {
+                continue;
+            }
+            self.line("");
+            self.open(header);
+            self.alias_access(gd, "property", "value");
+            let call = if gd == "_get" { "base._Get(property)" } else { "base._Set(property, value)" };
+            self.line(&format!("return {call};"));
+            self.close();
+        }
         if !has_ready && !onready.is_empty() {
             self.line("");
             self.begin_function("_ready", Ty::Void, false);
@@ -305,6 +345,27 @@ impl<'a> Emitter<'a> {
         }
         self.close();
         self.class = outer_class;
+    }
+
+    /// Members of the current class whose GDScript name C# cannot declare.
+    fn aliases(&self) -> Vec<&'a Sym> {
+        let syms = self.syms;
+        syms.classes[self.class].members.iter().filter(|m| m.alias.is_some()).collect()
+    }
+
+    /// Lets untyped code reach renamed members under their GDScript names.
+    fn alias_access(&mut self, method: &str, property: &str, value: &str) {
+        for sym in self.aliases() {
+            let gd = encode(sym.alias.as_deref().unwrap_or(""));
+            let cs = escape(&sym.cs);
+            if method == "_get" {
+                let v = self.coerce(cs, &sym.ty, &Ty::Variant);
+                self.line(&format!("if ({property} == {gd}) return {v};"));
+            } else {
+                let v = self.coerce(value.to_string(), &Ty::Variant, &sym.ty);
+                self.line(&format!("if ({property} == {gd}) {{ {cs} = {v}; return true; }}"));
+            }
+        }
     }
 
     fn has_ready(&self, class: usize) -> bool {
@@ -402,12 +463,17 @@ impl<'a> Emitter<'a> {
                 "flags_3d_physics" => hint("Layers3DPhysics"),
                 "flags_3d_navigation" => hint("Layers3DNavigation"),
                 "flags_avoidance" => hint("LayersAvoidance"),
-                "storage" => "[Export(PropertyHint.None, \"\", PropertyUsageFlags.Storage)]".into(),
+                "storage" => {
+                    self.diags.warn(self.path, a.pos, "GD2CS002", "`@export_storage` has no C# equivalent; the property is also shown in the inspector".into());
+                    "[Export]".into()
+                }
                 "custom" => {
                     let code: Vec<String> = a.args.iter().map(|e| self.expr(e)).collect();
-                    let usage = code.get(2).map(|u| format!(", (PropertyUsageFlags)({u})")).unwrap_or_default();
+                    if code.len() > 2 {
+                        self.diags.warn(self.path, a.pos, "GD2CS002", "`@export_custom` usage flags have no C# equivalent".into());
+                    }
                     let hs = code.get(1).cloned().unwrap_or_else(|| "\"\"".into());
-                    format!("[Export((PropertyHint)({}), {hs}{usage})]", code.first().cloned().unwrap_or_default())
+                    format!("[Export((PropertyHint)({}), {hs})]", code.first().cloned().unwrap_or_default())
                 }
                 _ => {
                     self.diags.error(self.path, a.pos, "GD2CS002", format!("unsupported annotation `@{}`", a.name));
@@ -504,7 +570,6 @@ impl<'a> Emitter<'a> {
 
     fn property(&mut self, v: &VarDecl, sym: &Sym, vis: &str, stat: &str, tn: &str, init: &str) {
         let field = backing(&sym.cs);
-        self.line(&format!("private {stat}{tn} {field}{init};"));
         self.open(&format!("{vis} {stat}{tn} {}", escape(&sym.cs)));
         match &v.getter {
             Some(Accessor::Inline(_, body)) => {
@@ -553,6 +618,8 @@ impl<'a> Emitter<'a> {
         }
         self.accessor_of = None;
         self.close();
+        // Below the property, which the comments and attributes above belong to.
+        self.line(&format!("private {stat}{tn} {field}{init};"));
     }
 
     /// The property whose accessor method `func` is, so that it writes the field directly.
@@ -605,16 +672,35 @@ impl<'a> Emitter<'a> {
             }
         }
         let is_init = f.name == "_init";
-        let ret = sym.ty.clone();
+        let ret = match API.virtual_method(syms.engine_base(class), &f.name).filter(|_| sym.engine_virtual) {
+            Some(v) if is_primitive(&v.ty) => Ty::Builtin(v.ty.clone()),
+            _ => sym.ty.clone(),
+        };
         self.begin_function(&f.name, ret.clone(), f.is_static);
         self.accessor_of = self.accessor_method_of(&f.name);
         let names: Vec<String> = f.params.iter().map(|p| self.new_local(&p.local.name)).collect();
         let types: Vec<Ty> = sym.params.iter().map(|p| p.ty.clone()).collect();
-        let type_names: Vec<String> = types.iter().map(|t| self.type_name(t)).collect();
+        let mut type_names: Vec<String> = types.iter().map(|t| self.type_name(t)).collect();
+        let virt = if sym.engine_virtual { API.virtual_method(syms.engine_base(class), &f.name) } else { None };
+        if let Some(v) = virt {
+            for (name, p) in type_names.iter_mut().zip(&v.params) {
+                if is_primitive(&p.ty) {
+                    name.clone_from(&p.ty);
+                }
+            }
+        }
         // C# only accepts constant defaults, and only at the end of the list.
+        for (name, p) in type_names.iter_mut().zip(&sym.params) {
+            if p.by_ref {
+                name.insert_str(0, "ref ");
+            }
+        }
         let constants: Vec<Option<String>> =
-            f.params.iter().zip(&types).map(|(p, t)| p.default.as_ref().and_then(|d| self.constant_default(d, t))).collect();
-        let kept_from = constants.iter().rposition(Option::is_none).map(|i| i + 1).unwrap_or(0);
+            f.params.iter().zip(&types).map(|(p, t)| p.default.as_ref().filter(|_| !matches!(t, Ty::Packed(_))).and_then(|d| self.constant_default(d, t))).collect();
+        // A call by name has to match the argument count exactly, which needs real overloads.
+        // Godot also creates scripts through a constructor without parameters.
+        let by_name = sym.external || sym.engine_called || sym.signal_handler || f.name == "_init";
+        let kept_from = if by_name { f.params.len() } else { constants.iter().rposition(Option::is_none).map(|i| i + 1).unwrap_or(0) };
         let params: Vec<String> = (0..f.params.len())
             .map(|i| {
                 let default = constants[i].as_ref().filter(|_| i >= kept_from).map(|d| format!(" = {d}")).unwrap_or_default();
@@ -634,12 +720,16 @@ impl<'a> Emitter<'a> {
         let engine_called = sym.engine_virtual || sym.signal_handler || sym.engine_called || sym.external;
         if is_init {
             let mut base_args = f.base_args.as_deref();
-            let mut skip = 0;
-            if let Some(Stmt { kind: StmtKind::Expr(Expr { kind: ExprKind::Super(n, args), .. }), .. }) = f.body.first()
-                && n.is_empty()
-            {
-                base_args = Some(args);
-                skip = 1;
+            // C# calls the base constructor first, wherever `super()` is.
+            let mut super_call = None;
+            for (i, s) in f.body.iter().enumerate() {
+                if let StmtKind::Expr(Expr { kind: ExprKind::Super(n, args), .. }) = &s.kind
+                    && (n.is_empty() || n == "_init")
+                {
+                    base_args = Some(args);
+                    super_call = Some(i);
+                    break;
+                }
             }
             let base = match base_args {
                 Some(args) => {
@@ -656,9 +746,32 @@ impl<'a> Emitter<'a> {
                 None => String::new(),
             };
             self.open(&format!("public {cs}({}){base}", params.join(", ")));
+            // An overload that evaluates a default on the instance cannot do so in `this(..)`.
+            let shared = f.params.iter().filter_map(|p| p.default.as_ref()).any(|d| self.needs_instance(d));
+            if shared {
+                self.line(&format!("Construct({});", names.join(", ")));
+                self.close();
+                self.open(&format!("private void Construct({})", params.join(", ")));
+            }
+            assigned_locals(&f.body, &mut self.mutable);
             self.field_inits(ctor_inits);
-            self.stmts(&f.body[skip..]);
+            let (before, after) = match super_call {
+                Some(i) => (&f.body[..i], &f.body[i + 1..]),
+                None => (&f.body[..], &f.body[..0]),
+            };
+            // Constructors cannot be `async`.
+            let run = sym.coroutine.then(|| self.temp("Run"));
+            if let Some(run) = &run {
+                self.open(&format!("async void {run}()"));
+            }
+            self.stmts(before);
+            self.stmts(after);
+            if let Some(run) = run {
+                self.close();
+                self.line(&format!("{run}();"));
+            }
             self.close();
+            self.overloads(m.pos, f, sym, &cs, "public", "", &constants, kept_from, &types);
             // Godot instantiates scripts without arguments.
             if f.params.iter().any(|p| p.default.is_none()) {
                 self.line(&format!("public {cs}() {{ }}"));
@@ -686,15 +799,21 @@ impl<'a> Emitter<'a> {
             }
             self.open(&format!("{mods}{kw} {rt} {name}({})", params.join(", ")));
             assigned_locals(&f.body, &mut self.mutable);
-            if f.name == "_ready" {
-                self.onready(onready);
+            match f.name.as_str() {
+                "_ready" => self.onready(onready),
+                "_get" if sym.engine_virtual => self.alias_access("_get", &names[0], ""),
+                "_set" if sym.engine_virtual => self.alias_access("_set", &names[0], &names[1]),
+                _ => {}
             }
             self.body(&f.body);
             if self.ret != Ty::Void && falls_through(&f.body) {
                 self.line("return default;");
             }
             self.close();
-            self.overloads(m.pos, f, sym, &mods, &task, &constants, kept_from, &types);
+            self.overloads(m.pos, f, sym, &name, &mods, &rt, &constants, kept_from, &types);
+            if split {
+                self.overloads(m.pos, f, sym, &cs, &mods, "void", &constants, kept_from, &types);
+            }
         }
         self.accessor_of = None;
     }
@@ -715,7 +834,7 @@ impl<'a> Emitter<'a> {
 
     /// Forwarding overloads for defaults that C# cannot express in the signature.
     #[allow(clippy::too_many_arguments)]
-    fn overloads(&mut self, pos: Pos, f: &Func, sym: &Sym, mods: &str, task: &str, constants: &[Option<String>], kept_from: usize, types: &[Ty]) {
+    fn overloads(&mut self, pos: Pos, f: &Func, sym: &Sym, cs: &str, mods: &str, ret: &str, constants: &[Option<String>], kept_from: usize, types: &[Ty]) {
         let n = f.params.len();
         let has_default = |i: usize| f.params[i].default.is_some();
         // Defaulted parameters C# cannot declare.
@@ -756,15 +875,28 @@ impl<'a> Emitter<'a> {
                     };
                     defaults.push(format!("{tn} {name} = {value};"));
                 } else {
-                    params.push(format!("{tn} {name}"));
+                    params.push(format!("{}{tn} {name}", if sym.params[i].by_ref { "ref " } else { "" }));
                 }
-                names.push(name);
+                names.push(if sym.params[i].by_ref { format!("ref {name}") } else { name });
             }
-            let cs = escape(&sym.cs);
-            let ret = match (sym.coroutine, &sym.ty) {
-                (true, _) => task.to_string(),
-                (false, t) => self.type_name(t),
-            };
+            if f.name == "_init" && f.params.iter().filter_map(|p| p.default.as_ref()).any(|d| self.needs_instance(d)) {
+                self.open(&format!("{mods} {cs}({})", params.join(", ")));
+                defaults.iter().for_each(|d| self.line(d));
+                self.line(&format!("Construct({});", names.join(", ")));
+                self.close();
+                continue;
+            }
+            if f.name == "_init" {
+                // Defaults cannot use other parameters here, which only a method body could declare.
+                let args: Vec<String> = (0..n)
+                    .map(|i| match (&f.params[i].default, omitted.contains(&i)) {
+                        (Some(d), true) => constants[i].clone().unwrap_or_else(|| self.value(d, &types[i])),
+                        _ => names[i].clone(),
+                    })
+                    .collect();
+                self.line(&format!("{mods} {cs}({}) : this({}) {{ }}", params.join(", "), args.join(", ")));
+                continue;
+            }
             let mods = mods.replace(" override", "").replace(" virtual", "");
             self.open(&format!("{mods} {ret} {cs}({})", params.join(", ")));
             for d in defaults {
@@ -786,8 +918,14 @@ impl<'a> Emitter<'a> {
     }
 }
 
-fn backing(cs: &str) -> String {
-    format!("_{}Backing", camel(cs))
+/// C# numeric types other than those GDScript values are declared with.
+fn is_primitive(cs: &str) -> bool {
+    matches!(cs, "float" | "uint" | "ulong" | "byte")
+}
+
+pub fn backing(cs: &str) -> String {
+    // `color` and `_color` need different fields.
+    if cs.starts_with('_') { format!("_{cs}Backing") } else { format!("_{}Backing", camel(cs)) }
 }
 
 fn is_constant(e: &Expr) -> bool {
@@ -798,7 +936,7 @@ fn is_constant(e: &Expr) -> bool {
     ok
 }
 
-fn assigned_locals(b: &Block, out: &mut HashSet<String>) {
+pub fn assigned_locals(b: &Block, out: &mut HashSet<String>) {
     for s in b {
         match &s.kind {
             StmtKind::Assign(Expr { kind: ExprKind::Ident(n), res: Res::Local, .. }, ..) => {

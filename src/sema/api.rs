@@ -17,6 +17,8 @@ pub struct CsType {
     pub gd_name: String,
     pub base: Option<String>,
     pub is_value_type: bool,
+    /// Declared in GodotSharpEditor.
+    pub editor: bool,
     pub members: Vec<CsMember>,
     pub enums: HashMap<String, HashMap<String, i64>>,
 }
@@ -85,6 +87,14 @@ pub struct ExtClass {
     pub enums: Vec<ExtEnum>,
     #[serde(default)]
     pub members: Vec<ExtMember>,
+    #[serde(default)]
+    pub constructors: Vec<ExtConstructor>,
+}
+
+#[derive(Deserialize)]
+pub struct ExtConstructor {
+    #[serde(default)]
+    pub arguments: Vec<ExtRet>,
 }
 
 #[derive(Deserialize)]
@@ -163,6 +173,10 @@ impl Api {
         self.ext_builtins.contains_key(gd)
     }
 
+    pub fn is_editor_type(&self, cs: &str) -> bool {
+        self.sharp.types.get(cs).is_some_and(|t| t.editor)
+    }
+
     pub fn base_of(&self, cs: &str) -> Option<&str> {
         self.sharp.types.get(cs)?.base.as_deref()
     }
@@ -190,8 +204,8 @@ impl Api {
                 .iter()
                 .filter(|m| kinds.contains(&m.kind.as_str()))
                 .filter(|m| m.gd_name.as_deref() == Some(gd))
-                // Prefer the non-generic overload (`GetNode` over `GetNode<T>`).
-                .min_by_key(|m| m.ty == "T")
+                // Prefer the non-generic overload (`GetNode` over `GetNode<T>`) and arrays over spans.
+                .min_by_key(|m| (m.ty == "T", m.params.iter().any(|p| p.ty.contains("Span<"))))
                 .or_else(|| {
                     t.members
                         .iter()
@@ -232,7 +246,7 @@ impl Api {
         match cs {
             "void" => Ty::Void,
             "bool" => Ty::Bool,
-            "int" | "uint" => Ty::Int,
+            "int" | "uint" | "byte" | "sbyte" | "short" | "ushort" => Ty::Int,
             "long" | "ulong" => Ty::Long,
             "float" | "double" => Ty::Float,
             "string" => Ty::String,
@@ -256,6 +270,9 @@ impl Api {
                 if let Some(e) = cs.strip_prefix("Godot.Collections.Dictionary<").and_then(|s| s.strip_suffix('>')) {
                     let (k, v) = e.split_once(',').unwrap_or((e, "Variant"));
                     return Ty::Dict(Box::new(self.cs_ty(k)), Box::new(self.cs_ty(v)));
+                }
+                if let Some(e) = cs.strip_prefix("System.Nullable<").and_then(|s| s.strip_suffix('>')) {
+                    return self.cs_ty(e);
                 }
                 match self.sharp.types.get(cs) {
                     Some(t) if t.is_value_type => Ty::Builtin(cs.to_string()),
@@ -378,12 +395,50 @@ impl Api {
         method.map(|m| m.arguments.iter().map(|a| self.gd_ty(&a.ty)).collect()).unwrap_or_default()
     }
 
+    /// Parameter types of the constructor of `class` that takes `args`.
+    pub fn constructor_params(&self, class: &str, args: &[Ty]) -> Option<Vec<Ty>> {
+        let c = &self.ext.builtin_classes[*self.ext_builtins.get(class)?];
+        let candidates = c.constructors.iter().filter(|k| k.arguments.len() == args.len());
+        let typed = candidates.map(|k| k.arguments.iter().map(|a| self.gd_ty(&a.ty)).collect::<Vec<_>>());
+        typed.min_by_key(|params| {
+            let cost = |(p, a): (&Ty, &Ty)| match (p, a) {
+                (p, a) if p == a => 0,
+                (_, a) if a.is_dynamic() => 0,
+                (p, a) if p.is_numeric() && a.is_numeric() => 1,
+                (Ty::String | Ty::StringName, Ty::String | Ty::StringName) => 1,
+                (p, a) if p.is_object() && a.is_object() => 1,
+                _ => 10,
+            };
+            params.iter().zip(args).map(cost).sum::<u32>()
+        })
+    }
+
     pub fn builtin_member_ty(&self, class: &str, member: &str) -> Option<Ty> {
         let c = &self.ext.builtin_classes[*self.ext_builtins.get(class)?];
         c.members.iter().find(|m| m.name == member).map(|m| self.gd_ty(&m.ty))
     }
 
+    /// Parameter types of a global function.
+    pub fn utility_params(&self, name: &str) -> Vec<Ty> {
+        let f = self.ext.utility_functions.iter().find(|f| f.name == name);
+        f.map(|f| f.arguments.iter().map(|a| self.gd_ty(&a.ty)).collect()).unwrap_or_default()
+    }
+
+    /// Return type of a global function. Those of GDScript itself are not in the extension API.
     pub fn utility_ty(&self, name: &str) -> Option<Ty> {
+        match name {
+            "char" => return Some(Ty::String),
+            "ord" => return Some(Ty::script_int()),
+            // Unsigned 32-bit.
+            "hash" => return Some(Ty::Long),
+            "is_instance_of" | "type_exists" => return Some(Ty::Bool),
+            "Color8" => return Some(Ty::Builtin("Color".into())),
+            "convert" => return Some(Ty::Variant),
+            "weakref" => return Some(Ty::Engine("WeakRef".into())),
+            "print_debug" | "print_stack" => return Some(Ty::Void),
+            "get_stack" => return Some(Ty::untyped_array()),
+            _ => {}
+        }
         let f = self.ext.utility_functions.iter().find(|f| f.name == name)?;
         Some(f.return_type.as_deref().map(|t| self.gd_ty(t)).unwrap_or(Ty::Void))
     }

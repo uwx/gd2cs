@@ -1,8 +1,9 @@
 //! Statement emission.
 
 use super::csharp::Emitter;
-use super::expr::paren;
+use super::expr::{fits_int, is_invocation, paren};
 use crate::sema::api::API;
+use crate::sema::infer::packed_changes;
 use crate::sema::symbols::SymKind;
 use crate::sema::types::{ApiKind, Res, Ty};
 use crate::syntax::ast::*;
@@ -21,11 +22,75 @@ impl Emitter<'_> {
         self.close();
     }
 
+    /// Where a packed array has to be stored back to, when `s` reads it from a place that
+    /// GDScript would share and C# copies.
+    fn shared_source(&mut self, s: &Stmt, rest: &[Stmt]) -> Option<String> {
+        let StmtKind::Var(l, Some(init), _) = &s.kind else { return None };
+        if !matches!(l.ty, Ty::Packed(_)) {
+            return None;
+        }
+        let element = matches!(&init.kind, ExprKind::Index(base, _) if matches!(base.ty, Ty::Dict(..) | Ty::Array(_) | Ty::Map(..) | Ty::List(_) | Ty::Slice(_)));
+        let variable = matches!((&init.kind, &init.res), (ExprKind::Ident(_) | ExprKind::Attr(..), Res::Member(..) | Res::Local));
+        let (written, resized) = packed_changes(self.syms, rest, &l.name);
+        let lost = if element { written } else { variable && resized };
+        if !lost || self.is_copy(init) && !element {
+            return None;
+        }
+        let mut simple = true;
+        crate::sema::naming::visit_expr(init, &mut |e| simple &= !matches!(e.kind, ExprKind::Call(..) | ExprKind::Await(_) | ExprKind::Super(..)));
+        let source = self.expr(init);
+        // The code stores it itself, or changes what the place refers to.
+        let mut replaced = false;
+        crate::sema::naming::visit_stmts(rest, &mut |s| {
+            if let StmtKind::Assign(target, ..) = &s.kind {
+                let name = matches!(&target.kind, ExprKind::Ident(n) if *n == l.name);
+                replaced |= name || matches!(target.kind, ExprKind::Index(..) | ExprKind::Attr(..) | ExprKind::Ident(_)) && self.expr(target) == source;
+            }
+        });
+        (simple && !replaced).then_some(source)
+    }
+
+    /// Whether the resource in local `name` stays inside `rest`, so that it can be closed at its end.
+    fn stays_local(rest: &[Stmt], name: &str) -> bool {
+        let mut uses = 0;
+        let mut receivers = 0;
+        crate::sema::naming::visit_block(rest, &mut |e| match &e.kind {
+            ExprKind::Ident(n) if n == name => uses += 1,
+            ExprKind::Attr(b, _) => receivers += u32::from(matches!(&b.kind, ExprKind::Ident(n) if n == name)),
+            ExprKind::Unary(op, b) if op == "not" => receivers += u32::from(matches!(&b.kind, ExprKind::Ident(n) if n == name)),
+            ExprKind::Binary(a, op, _) if op == "==" || op == "!=" => {
+                receivers += u32::from(matches!(&a.kind, ExprKind::Ident(n) if n == name));
+            }
+            // Passing it on is fine as long as the callee is done with it on return.
+            ExprKind::Call(f, args) if matches!(f.res, Res::Member(..)) => {
+                receivers += args.iter().filter(|a| matches!(&a.kind, ExprKind::Ident(n) if n == name)).count() as u32;
+            }
+            _ => {}
+        });
+        crate::sema::naming::visit_stmts(rest, &mut |s| {
+            if let StmtKind::If(arms, _) = &s.kind {
+                receivers += arms.iter().filter(|a| matches!(&a.0.kind, ExprKind::Ident(n) if n == name)).count() as u32;
+            }
+        });
+        uses == receivers
+    }
+
     pub fn stmts(&mut self, b: &[Stmt]) {
-        for s in b {
+        for (i, s) in b.iter().enumerate() {
+            let rest = &b[i + 1..];
             self.comments(&s.comments);
             let start = self.out.len();
             self.stmt(s);
+            for l in std::mem::take(&mut self.after) {
+                self.line(&l);
+            }
+            // GDScript closes a file when its last reference goes away; C# only when it is collected.
+            if let StmtKind::Var(l, Some(_), _) = &s.kind
+                && matches!(&l.ty, Ty::Engine(e) if e == "FileAccess")
+                && Self::stays_local(rest, &l.name)
+            {
+                self.out.insert_str(start + 4 * self.indent, "using ");
+            }
             if let Some(t) = &s.trailing
                 && self.out.len() > start
                 && self.out.ends_with(";\n")
@@ -34,6 +99,17 @@ impl Emitter<'_> {
                 self.out.push_str(&format!(" //{t}\n"));
             } else if let Some(t) = &s.trailing {
                 self.line(&format!("//{t}"));
+            }
+            if let Some(source) = self.shared_source(s, rest) {
+                let StmtKind::Var(l, ..) = &s.kind else { unreachable!("only variables share") };
+                let name = self.local(&l.name);
+                self.open("try");
+                self.stmts(rest);
+                self.close();
+                self.open("finally");
+                self.line(&format!("{source} = {name}; // shared in GDScript"));
+                self.close();
+                return;
             }
         }
     }
@@ -105,10 +181,7 @@ impl Emitter<'_> {
             _ => self.expr(e),
         };
         let statement = matches!(e.kind, ExprKind::Call(..) | ExprKind::Super(..) | ExprKind::Await(_))
-            && code.ends_with(')')
-            && !code.starts_with(['(', '!'])
-            && !code.contains(") == ")
-            && !code.contains(") >= ");
+            && (is_invocation(&code) || code.contains(" = Rt.SetScript("));
         // A coroutine started without `await` discards its task on purpose.
         let started = matches!(&e.kind, ExprKind::Call(f, _) if matches!(&f.res, Res::Member(c, n)
             if self.syms.classes[*c].get(n).is_some_and(|s| s.coroutine && !(s.engine_virtual || s.signal_handler || s.engine_called || s.external))));
@@ -117,7 +190,7 @@ impl Emitter<'_> {
     }
 
     /// Whether assigning through `e` would modify a temporary copy.
-    fn is_copy(&self, e: &Expr) -> bool {
+    pub fn is_copy(&self, e: &Expr) -> bool {
         match (&e.kind, &e.res) {
             (_, Res::Local) => false,
             (_, Res::Member(c, n)) => {
@@ -162,8 +235,8 @@ impl Emitter<'_> {
         out
     }
 
-    /// The C# type of an engine or struct member being written, when it differs from the GDScript one.
-    fn cs_member_type(&self, target: &Expr) -> Option<&'static str> {
+    /// The C# type of an engine or struct member, which can differ from the GDScript one.
+    pub fn cs_member_type(&self, target: &Expr) -> Option<&'static str> {
         let Res::Api { cs, owner, .. } = &target.res else { return None };
         let owner = owner.as_deref().or(match &target.kind {
             ExprKind::Attr(base, _) => match &base.ty {
@@ -189,8 +262,14 @@ impl Emitter<'_> {
             _ => target.ty.clone(),
         };
         let target_ty = if target_ty == Ty::Unknown { Ty::Variant } else { target_ty };
-        let single = matches!(&target.kind, ExprKind::Index(base, _) if matches!(&base.ty, Ty::Packed(t) if **t == Ty::Float));
-        let cs_type = if single { Some("float") } else { self.cs_member_type(&target) };
+        let cs_type = match &target.kind {
+            ExprKind::Index(base, _) => match &base.ty {
+                Ty::Packed(t) if **t == Ty::Float => Some("float"),
+                Ty::Builtin(b) if b.starts_with("Vector") => Some(if b.ends_with('I') { "int" } else { "float" }),
+                _ => None,
+            },
+            _ => self.cs_member_type(&target),
+        };
 
         // Targets reached by name at run time have no C# lvalue.
         let dynamic = match (&target.kind, &target.res) {
@@ -228,6 +307,10 @@ impl Emitter<'_> {
                 None => {
                     let v = match cs_type {
                         Some("int") => self.value(value, &Ty::Int),
+                        Some(t @ ("uint" | "ulong")) => {
+                            let v = self.value(value, &Ty::Long);
+                            format!("({t}){}", paren(v))
+                        }
                         Some("float") => {
                             let v = self.value(value, &Ty::Float);
                             format!("(float){}", paren(v))
@@ -240,11 +323,14 @@ impl Emitter<'_> {
                     let mut combined = Expr::new(target.pos, ExprKind::Binary(Box::new(target.clone()), bin.to_string(), Box::new(value.clone())));
                     combined.ty = if target_ty.is_dynamic() || value.ty.is_dynamic() { Ty::Variant } else { target_ty.clone() };
                     let v = self.value(&combined, &target_ty);
-                    format!("{lhs} = {v};")
+                    match cs_type {
+                        Some(t @ ("float" | "int" | "uint" | "ulong")) => format!("{lhs} = ({t}){};", paren(v)),
+                        _ => format!("{lhs} = {v};"),
+                    }
                 }
                 Some(bin) => {
                     let v = self.expr(value);
-                    let narrows = matches!(target_ty, Ty::Int | Ty::Long) && value.ty == Ty::Float || target_ty == Ty::Int && value.ty == Ty::Long && !matches!(value.kind, ExprKind::Int(_));
+                    let narrows = matches!(target_ty, Ty::Int | Ty::Long) && value.ty == Ty::Float || target_ty == Ty::Int && value.ty == Ty::Long && !fits_int(value);
                     if narrows {
                         let t = self.type_name(&target_ty);
                         format!("{lhs} = ({t})({lhs} {bin} {});", paren(v))
@@ -296,7 +382,8 @@ impl Emitter<'_> {
     }
 
     fn for_loop(&mut self, l: &Local, iter: &Expr, body: &[Stmt]) {
-        let assigned = assigns(body, &l.name);
+        // The members of a `foreach` variable that is a value cannot be written either.
+        let assigned = assigns(body, &l.name, l.ty.is_dynamic() || l.ty.is_struct());
         let elem_tn = self.type_name(&l.ty);
         self.scopes.push(Default::default());
         let range = match &iter.kind {
@@ -401,14 +488,20 @@ impl Emitter<'_> {
         let subject = self.expr(v);
         if switch {
             self.open(&format!("switch ({subject})"));
+            let mut seen = std::collections::HashSet::new();
             for arm in arms {
                 let wildcard = arm.patterns.iter().any(is_wildcard);
+                // C# rejects a repeated case; the first one wins in GDScript.
+                let labels: Vec<String> = arm.patterns.iter().filter(|p| !is_wildcard(p)).map(|p| self.value(p, &v.ty)).collect();
+                let labels: Vec<String> = labels.into_iter().filter(|l| seen.insert(l.clone())).collect();
+                if labels.is_empty() && !wildcard {
+                    continue;
+                }
                 if wildcard {
                     self.line("default:");
                 } else {
-                    for p in &arm.patterns {
-                        let p = self.value(p, &v.ty);
-                        self.line(&format!("case {p}:"));
+                    for l in labels {
+                        self.line(&format!("case {l}:"));
                     }
                 }
                 self.open("");
@@ -561,11 +654,18 @@ fn blocks(s: &Stmt) -> Vec<&Block> {
     }
 }
 
-/// Whether the body reassigns the local `name`.
-fn assigns(b: &[Stmt], name: &str) -> bool {
+/// Whether the body reassigns the local `name`, or with `parts` a member of it.
+fn assigns(b: &[Stmt], name: &str, parts: bool) -> bool {
+    fn root(e: &Expr) -> &Expr {
+        match &e.kind {
+            ExprKind::Attr(b, _) | ExprKind::Index(b, _) => root(b),
+            _ => e,
+        }
+    }
     b.iter().any(|s| {
-        matches!(&s.kind, StmtKind::Assign(Expr { kind: ExprKind::Ident(n), .. }, ..) if n == name)
-            || blocks(s).into_iter().any(|b| assigns(b, name))
+        matches!(&s.kind, StmtKind::Assign(target, ..)
+            if matches!(&if parts { root(target) } else { target }.kind, ExprKind::Ident(n) if n == name))
+            || blocks(s).into_iter().any(|b| assigns(b, name, parts))
     })
 }
 

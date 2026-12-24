@@ -65,7 +65,7 @@ gd2cs infers types from how your whole project uses each value, including functi
 
 ### Integers
 
-A GDScript `int` is 64-bit, so gd2cs writes it as C# `long`. Calls into the engine narrow it to `int` where Godot's C# API needs that. `--int32` writes `int` instead, which reads more naturally but truncates values beyond about 2.1 billion.
+A GDScript `int` is 64-bit, so gd2cs writes it as C# `long`. Calls into the engine narrow it to `int` where Godot's C# API needs that. `--int32` writes `int` instead, which reads more naturally but truncates values beyond about 2.1 billion. Object instance IDs and hashes are larger than that, so do not use it if your code stores them.
 
 ### Collections
 
@@ -93,8 +93,9 @@ With `--rename-referenced`, it also renames members used by scenes and resources
 | `GD2CS004` | A function signature was changed to work in C# |
 | `GD2CS005` | A collection stayed a Godot collection |
 | `GD2CS006` | A member kept its GDScript name |
+| `GD2CS007` | A change to a packed array does not reach the caller |
 
-Codes 001 to 003 are errors. The others are warnings.
+Codes 001 to 003 are errors, except that 002 is a warning for a few export annotations C# only partly supports. The others are warnings.
 
 A script with a parse error is copied without changes. For codes 002 and 003, gd2cs usually adds an `#error` line to the C# file so the build fails where you need to make a manual change.
 
@@ -104,6 +105,9 @@ The command exits with status 0 on success, 1 if the conversion has errors, and 
 
 - Some built-in methods, mainly typed collection and `Callable` queries and locale-aware string rules, are run through GDScript. They behave the same but are slower, so avoid them in code that runs every frame. They appear as `Rt.Gd` calls in the C# output.
 - `Callable.create` works with objects only.
-- Testing covers small sample projects and Godot's Dodge the Creeps demo. A successful build does not guarantee that a larger game behaves as it did before, so test it thoroughly.
+- C# frees objects such as resources some time after their last use, not immediately. Code that relies on a `WeakRef` or an instance ID becoming invalid at once behaves differently.
+- Code that is still untyped after conversion can run slower than the original GDScript, because each access goes through the engine. `--lower` helps, and so do type annotations in the original.
+- Scripts that read your `.gd` files while running no longer find them.
+- Testing covers small sample projects, Godot's Dodge the Creeps demo, and the PoiBuilder editor plugin with its test suite. A successful build does not guarantee that your game behaves as it did before, so test it thoroughly.
 
 Keep your project under version control or keep a backup while you move to the C# version.

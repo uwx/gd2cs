@@ -41,8 +41,12 @@ internal static class Rt
 
     static bool IsText(Variant v) => v.VariantType is Variant.Type.String or Variant.Type.StringName or Variant.Type.NodePath;
 
+    static bool IsNull(Variant v) => v.VariantType == Variant.Type.Nil || v.VariantType == Variant.Type.Object && v.AsGodotObject() == null;
+
     public static bool Eq(Variant a, Variant b)
     {
+        if (IsNull(a) || IsNull(b))
+            return IsNull(a) && IsNull(b);
         if (IsNumber(a) && IsNumber(b))
             return a.VariantType == Variant.Type.Int && b.VariantType == Variant.Type.Int ? a.AsInt64() == b.AsInt64() : a.AsDouble() == b.AsDouble();
         if (IsText(a) && IsText(b))
@@ -51,7 +55,17 @@ internal static class Rt
             return false;
         if (a.VariantType == Variant.Type.Object)
             return a.AsGodotObject() == b.AsGodotObject();
-        return GD.VarToStr(a) == GD.VarToStr(b);
+        return a.VariantType switch
+        {
+            Variant.Type.Nil => true,
+            Variant.Type.Bool => a.AsBool() == b.AsBool(),
+            Variant.Type.Vector2 => a.AsVector2() == b.AsVector2(),
+            Variant.Type.Vector2I => a.AsVector2I() == b.AsVector2I(),
+            Variant.Type.Vector3 => a.AsVector3() == b.AsVector3(),
+            Variant.Type.Vector3I => a.AsVector3I() == b.AsVector3I(),
+            Variant.Type.Color => a.AsColor() == b.AsColor(),
+            _ => Bridge('b', "return a0 == a1", [a, b]).AsBool(),
+        };
     }
 
     public static bool Matches(Variant subject, Variant pattern) =>
@@ -75,7 +89,7 @@ internal static class Rt
                 Variant.Operator.Greater => string.CompareOrdinal(x, y) > 0,
                 Variant.Operator.GreaterEqual => string.CompareOrdinal(x, y) >= 0,
                 Variant.Operator.Module => Format(x, b),
-                _ => throw Invalid(op, a, b),
+                _ => Dynamic(op, a, b),
             };
         }
         if (IsText(a) && op == Variant.Operator.Module)
@@ -100,7 +114,7 @@ internal static class Rt
                 Variant.Operator.LessEqual => x <= y,
                 Variant.Operator.Greater => x > y,
                 Variant.Operator.GreaterEqual => x >= y,
-                _ => throw Invalid(op, a, b),
+                _ => Dynamic(op, a, b),
             };
         }
         if (IsNumber(a) && IsNumber(b))
@@ -117,7 +131,7 @@ internal static class Rt
                 Variant.Operator.LessEqual => x <= y,
                 Variant.Operator.Greater => x > y,
                 Variant.Operator.GreaterEqual => x >= y,
-                _ => throw Invalid(op, a, b),
+                _ => Dynamic(op, a, b),
             };
         }
         if (a.VariantType == Variant.Type.Array && op == Variant.Operator.Add)
@@ -126,7 +140,7 @@ internal static class Rt
         float s = IsNumber(b) ? (float)b.AsDouble() : 0;
         switch (a.VariantType)
         {
-            case Variant.Type.Vector2:
+            case Variant.Type.Vector2 when IsNumber(b) || b.VariantType == Variant.Type.Vector2:
                 var v2 = a.AsVector2();
                 if (IsNumber(b))
                     return op == Variant.Operator.Multiply ? v2 * s : v2 / s;
@@ -137,9 +151,9 @@ internal static class Rt
                     Variant.Operator.Subtract => v2 - w2,
                     Variant.Operator.Multiply => v2 * w2,
                     Variant.Operator.Divide => v2 / w2,
-                    _ => throw Invalid(op, a, b),
+                    _ => Dynamic(op, a, b),
                 };
-            case Variant.Type.Vector3:
+            case Variant.Type.Vector3 when IsNumber(b) || b.VariantType == Variant.Type.Vector3:
                 var v3 = a.AsVector3();
                 if (IsNumber(b))
                     return op == Variant.Operator.Multiply ? v3 * s : v3 / s;
@@ -150,16 +164,38 @@ internal static class Rt
                     Variant.Operator.Subtract => v3 - w3,
                     Variant.Operator.Multiply => v3 * w3,
                     Variant.Operator.Divide => v3 / w3,
-                    _ => throw Invalid(op, a, b),
+                    _ => Dynamic(op, a, b),
                 };
         }
         if (IsNumber(a) && op == Variant.Operator.Multiply)
             return Op(op, b, a);
-        throw Invalid(op, a, b);
+        return Dynamic(op, a, b);
     }
 
-    static Exception Invalid(Variant.Operator op, Variant a, Variant b) =>
-        new InvalidOperationException($"Invalid operands {a.VariantType} and {b.VariantType} for {op}.");
+    /// <summary>Operands GodotSharp has no common operator for.</summary>
+    static Variant Dynamic(Variant.Operator op, Variant a, Variant b)
+    {
+        var symbol = op switch
+        {
+            Variant.Operator.Add => "+",
+            Variant.Operator.Subtract => "-",
+            Variant.Operator.Multiply => "*",
+            Variant.Operator.Divide => "/",
+            Variant.Operator.Module => "%",
+            Variant.Operator.Power => "**",
+            Variant.Operator.ShiftLeft => "<<",
+            Variant.Operator.ShiftRight => ">>",
+            Variant.Operator.BitAnd => "&",
+            Variant.Operator.BitOr => "|",
+            Variant.Operator.BitXor => "^",
+            Variant.Operator.Less => "<",
+            Variant.Operator.LessEqual => "<=",
+            Variant.Operator.Greater => ">",
+            Variant.Operator.GreaterEqual => ">=",
+            _ => throw new InvalidOperationException($"Invalid operands {a.VariantType} and {b.VariantType} for {op}."),
+        };
+        return Bridge('b', $"return a0 {symbol} a1", [a, b]);
+    }
 
     public static Variant Neg(Variant v) => v.VariantType switch
     {
@@ -167,7 +203,7 @@ internal static class Rt
         Variant.Type.Float => -v.AsDouble(),
         Variant.Type.Vector2 => -v.AsVector2(),
         Variant.Type.Vector3 => -v.AsVector3(),
-        _ => throw new InvalidOperationException($"Cannot negate {v.VariantType}."),
+        _ => Bridge('b', "return -a0", [v]),
     };
 
     public static Variant BitNot(Variant v) => ~v.AsInt64();
@@ -218,11 +254,13 @@ internal static class Rt
         if (OS.IsStdOutVerbose()) GD.Print(Join(values));
     }
 
+    /// <summary>The GDScript <c>%</c> operator with an operand that may be an array of arguments.</summary>
+    public static string FormatWith(string format, Variant args) =>
+        args.VariantType == Variant.Type.Array ? Format(format, args.AsGodotArray().ToArray()) : Format(format, [args]);
+
     /// <summary>The GDScript <c>%</c> operator.</summary>
     public static string Format(string format, params Variant[] args)
     {
-        if (args.Length == 1 && args[0].VariantType == Variant.Type.Array)
-            args = args[0].AsGodotArray().ToArray();
         var culture = System.Globalization.CultureInfo.InvariantCulture;
         var result = new System.Text.StringBuilder();
         var next = 0;
@@ -278,7 +316,7 @@ internal static class Rt
             case Variant.Type.Vector3:
                 var b = v.AsVector3();
                 return name == "x" ? b.X : name == "y" ? b.Y : b.Z;
-            default: throw new InvalidOperationException($"Cannot read '{name}' of {v.VariantType}.");
+            default: return Bridge('b', $"return a0.{name}", [v]);
         }
     }
 
@@ -297,7 +335,7 @@ internal static class Rt
                 var b = target.AsVector3();
                 if (name == "x") b.X = (float)value; else if (name == "y") b.Y = (float)value; else b.Z = (float)value;
                 return b;
-            default: throw new InvalidOperationException($"Cannot write '{name}' of {target.VariantType}.");
+            default: return Bridge('b', $"a0.{name} = a1\n\treturn a0", [target, value]);
         }
     }
 
@@ -306,7 +344,8 @@ internal static class Rt
         Variant.Type.Array => At(v.AsGodotArray(), key.AsInt32()),
         Variant.Type.Dictionary => v.AsGodotDictionary()[key],
         Variant.Type.String => v.AsString()[key.AsInt32()].ToString(),
-        _ => Get(v, key.AsString()),
+        Variant.Type.Object => v.AsGodotObject().Get(key.AsString()),
+        _ => Bridge('b', "return a0[a1]", [v, key]),
     };
 
     static Variant At(Godot.Collections.Array a, int i) => a[i < 0 ? a.Count + i : i];
@@ -324,9 +363,13 @@ internal static class Rt
             var d = v.AsGodotDictionary();
             d[key] = value;
         }
-        else
+        else if (v.VariantType == Variant.Type.Object)
         {
             v.AsGodotObject().Set(key.AsString(), value);
+        }
+        else
+        {
+            Bridge('b', "a0[a1] = a2", [v, key, value]);
         }
     }
 
@@ -375,8 +418,73 @@ internal static class Rt
         _ => throw new InvalidOperationException($"Cannot search {hay.VariantType}."),
     };
 
+    public static GodotObject Object(GodotObject o) => o;
+
+    public static GodotObject Object(Variant v) => v.AsGodotObject();
+
+    public static bool IsInstanceValid(GodotObject o) => GodotObject.IsInstanceValid(o);
+
+    /// <summary>GodotSharp cannot read a freed object out of a Variant.</summary>
+    public static bool IsInstanceValid(Variant v) => Bridge('s', "is_instance_valid", [v]).AsBool();
+
+    public static Variant Max(Variant a, Variant b) => Op(Variant.Operator.Less, a, b).AsBool() ? b : a;
+
+    public static Variant Min(Variant a, Variant b) => Op(Variant.Operator.Less, b, a).AsBool() ? b : a;
+
     public static bool IsType(Variant value, Variant type) =>
-        type.AsGodotObject() is CSharpScript script && value.AsGodotObject()?.GetScript().AsGodotObject() == script;
+        Bridge('b', "return is_instance_of(a0, a1)", [value, type]).AsBool();
+
+    /// <summary>The script resource of a class, which is what a GDScript class name evaluates to.</summary>
+    public static Script Script<T>() where T : GodotObject
+    {
+        if (Attribute.GetCustomAttribute(typeof(T), typeof(ScriptPathAttribute)) is ScriptPathAttribute file)
+            return GD.Load<Script>(file.Path);
+        // Nested classes have no file.
+        var instance = Activator.CreateInstance<T>();
+        var script = instance.GetScript().As<Script>();
+        if (instance is not RefCounted) instance.Free();
+        return script;
+    }
+
+    /// <summary>Sets the script and returns the C# object that replaces <paramref name="o"/>.</summary>
+    public static T SetScript<T>(T o, Variant script) where T : GodotObject
+    {
+        var id = o.GetInstanceId();
+        o.SetScript(script);
+        return (T)GodotObject.InstanceFromId(id);
+    }
+
+    /// <summary>What the name of an engine class evaluates to.</summary>
+    public static Variant Native(string name) => Bridge('b', "return " + name, []);
+
+    public static Color Color8(long r, long g, long b, long a = 255) => new(r / 255f, g / 255f, b / 255f, a / 255f);
+
+    /// <summary>The managed call stack in the format of GDScript's <c>get_stack</c>.</summary>
+    public static Godot.Collections.Array GetStack()
+    {
+        var result = new Godot.Collections.Array();
+        foreach (var frame in new System.Diagnostics.StackTrace(1, true).GetFrames())
+        {
+            if (frame.GetFileName() is not { } file) continue;
+            result.Add(new Godot.Collections.Dictionary
+            {
+                { "source", ProjectSettings.LocalizePath(file) },
+                { "function", frame.GetMethod()?.Name ?? "" },
+                { "line", frame.GetFileLineNumber() },
+            });
+        }
+        return result;
+    }
+
+    public static void PrintStack()
+    {
+        var n = 0;
+        foreach (var f in GetStack())
+        {
+            var d = f.AsGodotDictionary();
+            GD.Print($"Frame {n++} - {d["source"]}:{d["line"]} in function '{d["function"]}'");
+        }
+    }
 
     public static bool IsArray(Variant v, int count, bool open) =>
         v.VariantType == Variant.Type.Array && (open ? v.AsGodotArray().Count >= count : v.AsGodotArray().Count == count);
@@ -391,7 +499,7 @@ internal static class Rt
         Variant.Type.String or Variant.Type.StringName => v.AsString().Length,
         Variant.Type.Array => v.AsGodotArray().Count,
         Variant.Type.Dictionary => v.AsGodotDictionary().Count,
-        _ => throw new InvalidOperationException($"{v.VariantType} has no length."),
+        _ => Bridge('b', "return a0.size()", [v]).AsInt32(),
     };
 
     public static Godot.Collections.Array Range(long end) => Range(0, end, 1);
@@ -424,7 +532,8 @@ internal static class Rt
                 foreach (var x in Chars(v.AsString())) yield return x;
                 break;
             default:
-                throw new InvalidOperationException($"Cannot iterate {v.VariantType}.");
+                foreach (var x in Bridge('b', "return Array(a0)", [v]).AsGodotArray()) yield return x;
+                break;
         }
     }
 
@@ -518,6 +627,8 @@ internal static class Rt
         target.AddRange(items);
     }
 
+    public static bool SameElements<T>(T[] a, T[] b) => a.AsSpan().SequenceEqual(b);
+
     public static void Append<T>(ref T[] a, T value)
     {
         Array.Resize(ref a, a.Length + 1);
@@ -542,11 +653,36 @@ internal static class Rt
         return a[from..to];
     }
 
+    public static List<T> ToList<T>(IEnumerable<T> items) => new(items);
+
+    public static Godot.Collections.Array ToArray<[MustBeVariant] T>(IEnumerable<T> items) => new(items.Select(x => Variant.From(x)).ToArray());
+
     public static Variant[] ToArgs(Godot.Collections.Array a) => a.ToArray();
 
     public static bool IsValid(Callable c) => c.Delegate != null || c.Target != null && GodotObject.IsInstanceValid(c.Target) && c.Target.HasMethod(c.Method);
 
     static GDScript _forwarder;
+    static bool _releases;
+
+    /// <summary>
+    /// Releases the GDScript objects held here before the engine shuts down, which otherwise
+    /// can crash when it cleans up after GDScript itself is gone.
+    /// </summary>
+    static void ReleaseOnExit()
+    {
+        if (_releases || Engine.GetMainLoop() is not SceneTree tree) return;
+        _releases = true;
+        tree.Root.TreeExited += () =>
+        {
+            foreach (var bridge in Bridges.Values) bridge.Target?.Dispose();
+            Bridges.Clear();
+            foreach (var forwarder in Untargeted) forwarder.Dispose();
+            Untargeted.Clear();
+            _forwarder?.Dispose();
+            _forwarder = null;
+        };
+    }
+
     static readonly List<RefCounted> Untargeted = new();
 
     /// <summary>
@@ -557,11 +693,22 @@ internal static class Rt
     {
         if (_forwarder == null)
         {
+            ReleaseOnExit();
             _forwarder = new GDScript
             {
                 SourceCode = "var c: Callable\nvar b: Array\nvar n: int\nfunc f(...a):\n\treturn c.callv(a.slice(0, a.size() - n) + b)\n",
             };
             _forwarder.Reload();
+        }
+        // Equal arguments give an equal Callable, which `is_connected` and `disconnect` rely on.
+        if (c.Target != null && c.Target.HasMeta("_gd2cs_bound"))
+        {
+            foreach (var f in c.Target.GetMeta("_gd2cs_bound").AsGodotArray())
+            {
+                var known = (RefCounted)f;
+                if (known.Get("n").AsInt32() == dropped && known.Get("c").AsCallable().Equals(c) && Eq(known.Get("b"), bound))
+                    return new Callable(known, "f");
+            }
         }
         var forwarder = (RefCounted)_forwarder.New();
         forwarder.Set("c", c);
@@ -608,6 +755,7 @@ internal static class Rt
     {
         if (!Bridges.TryGetValue((kind, name, args.Length), out var function))
         {
+            ReleaseOnExit();
             var n = args.Length;
             var body = kind switch
             {
@@ -982,6 +1130,13 @@ internal static class Rt
 
     public static void Encode<T>(byte[] a, long offset, T value) where T : unmanaged =>
         System.Runtime.InteropServices.MemoryMarshal.Write(a.AsSpan((int)offset), in value);
+
+    public static string Substr(string s, int from, int length = -1) =>
+        from < 0 || from >= s.Length ? "" : s.Substring(from, length < 0 ? s.Length - from : Math.Min(length, s.Length - from));
+
+    public static string PadLeft(string s, int length, string with = " ") => s.PadLeft(length, with[0]);
+
+    public static string PadRight(string s, int length, string with = " ") => s.PadRight(length, with[0]);
 
     public static string Repeat(string s, int n) => string.Concat(Enumerable.Repeat(s, Math.Max(n, 0)));
 

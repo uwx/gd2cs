@@ -21,6 +21,10 @@ pub struct ParamSym {
     pub name: String,
     pub ty: Ty,
     pub declared: bool,
+    /// A packed array the function resizes, which callers see in GDScript.
+    pub by_ref: bool,
+    /// The function writes into this packed array.
+    pub written: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -28,6 +32,8 @@ pub struct Sym {
     pub name: String,
     /// C# identifier, assigned by `naming`.
     pub cs: String,
+    /// The GDScript name, when untyped code uses it but C# cannot declare it.
+    pub alias: Option<String>,
     pub kind: SymKind,
     /// Variable/constant type or return type.
     pub ty: Ty,
@@ -58,6 +64,7 @@ impl Sym {
         Sym {
             name: name.to_string(),
             cs: name.to_string(),
+            alias: None,
             kind,
             ty: Ty::Unknown,
             declared: false,

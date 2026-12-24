@@ -5,7 +5,7 @@ using System.Linq;
 using System.Reflection;
 using System.Text.Json;
 
-/// Reflects over GodotSharp and writes data/godotsharp.json for gd2cs.
+/// Reflects over GodotSharp and GodotSharpEditor and writes data/godotsharp.json for gd2cs.
 public partial class Main : Node
 {
     const BindingFlags Declared = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.Static | BindingFlags.DeclaredOnly;
@@ -13,14 +13,14 @@ public partial class Main : Node
     public override void _Ready()
     {
         var types = new SortedDictionary<string, object>(StringComparer.Ordinal);
-        foreach (var t in typeof(GodotObject).Assembly.GetExportedTypes())
+        foreach (var t in Exported())
         {
             if (t.IsEnum || t.Name is "PropertyName" or "MethodName" or "SignalName" || typeof(Delegate).IsAssignableFrom(t))
                 continue;
             types[TypeName(t)] = Dump(t);
         }
         var enums = new SortedDictionary<string, object>(StringComparer.Ordinal);
-        foreach (var t in typeof(GodotObject).Assembly.GetExportedTypes())
+        foreach (var t in Exported())
             if (t.IsEnum && !t.IsNested)
                 enums[TypeName(t)] = EnumValues(t);
         var path = ProjectSettings.GlobalizePath("res://") + "../../data/godotsharp.json";
@@ -28,6 +28,9 @@ public partial class Main : Node
         GD.Print($"apidump: {types.Count} types");
         GetTree().Quit();
     }
+
+    static IEnumerable<Type> Exported() =>
+        typeof(GodotObject).Assembly.GetExportedTypes().Concat(typeof(EditorPlugin).Assembly.GetExportedTypes());
 
     static Dictionary<string, long> EnumValues(Type e)
     {
@@ -56,6 +59,11 @@ public partial class Main : Node
         if (t.IsArray) return TypeName(t.GetElementType()) + "[]";
         if (t.IsGenericParameter) return t.Name;
         if (t == typeof(void)) return "void";
+        if (t == typeof(byte)) return "byte";
+        if (t == typeof(sbyte)) return "sbyte";
+        if (t == typeof(short)) return "short";
+        if (t == typeof(ushort)) return "ushort";
+        if (t == typeof(char)) return "char";
         if (t == typeof(int)) return "int";
         if (t == typeof(uint)) return "uint";
         if (t == typeof(long)) return "long";
@@ -123,6 +131,7 @@ public partial class Main : Node
         var cls = t.GetCustomAttributesData().FirstOrDefault(a => a.AttributeType.Name == "GodotClassNameAttribute");
         return new
         {
+            editor = t.Assembly == typeof(EditorPlugin).Assembly,
             gdName = cls != null ? (string)cls.ConstructorArguments[0].Value : t.Name,
             @base = t.BaseType == null || t.BaseType == typeof(object) || t.BaseType == typeof(ValueType) ? null : TypeName(t.BaseType),
             isValueType = t.IsValueType,

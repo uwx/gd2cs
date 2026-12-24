@@ -32,13 +32,13 @@ pub fn declare(asts: &[Class], syms: &mut Symbols) {
                     let mut s = Sym::new(n, SymKind::Signal, m.pos);
                     s.ty = Ty::Builtin("Signal".into());
                     s.declared = true;
-                    s.params = params.iter().map(|p| ParamSym { name: p.local.name.clone(), ty: Ty::Unknown, declared: false }).collect();
+                    s.params = params.iter().map(|p| ParamSym { name: p.local.name.clone(), ty: Ty::Unknown, declared: false, by_ref: false, written: false }).collect();
                     Some(s)
                 }
                 MemberKind::Func(f) => {
                     let mut s = Sym::new(&f.name, SymKind::Func, f.pos);
                     s.is_static = f.is_static;
-                    s.params = f.params.iter().map(|p| ParamSym { name: p.local.name.clone(), ty: Ty::Unknown, declared: false }).collect();
+                    s.params = f.params.iter().map(|p| ParamSym { name: p.local.name.clone(), ty: Ty::Unknown, declared: false, by_ref: false, written: false }).collect();
                     Some(s)
                 }
                 MemberKind::Enum(e) => {
@@ -122,9 +122,11 @@ pub fn declare_types(asts: &[Class], syms: &mut Symbols, infer: bool) {
                         .params
                         .iter()
                         .enumerate()
-                        .map(|(n, p)| match &p.local.annot {
-                            Some(t @ TypeRef::Named(..)) => Some(syms.type_ref(i, t)),
-                            _ => virt.and_then(|v| v.params.get(n)).map(|cp| API.cs_ty(&cp.ty)),
+                        // An override must have the engine's signature, whatever is annotated.
+                        .map(|(n, p)| match (virt.and_then(|v| v.params.get(n)), &p.local.annot) {
+                            (Some(cp), _) => Some(API.cs_ty(&cp.ty)),
+                            (None, Some(t @ TypeRef::Named(..))) => Some(syms.type_ref(i, t)),
+                            _ => None,
                         })
                         .collect();
                     let mut ret = f.ret.as_ref().map(|t| syms.type_ref(i, t));
@@ -182,38 +184,40 @@ struct Walk<'a> {
     returns: Ty,
     has_await: bool,
     changed: bool,
+    /// Declarations are final; a variable that only ever holds `null` is a `Variant`.
+    settled: bool,
     report: Option<(&'a mut Diags, &'a str)>,
 }
 
 /// Runs inference until declarations stop changing, then reports unmapped names.
 pub fn analyze(asts: &mut [Class], syms: &mut Symbols, infer: bool, paths: &[String], diags: &mut Diags) {
     for _ in 0..12 {
-        if !pass(asts, syms, infer, None) {
+        if !pass(asts, syms, infer, false, None) {
             break;
         }
     }
     // Whatever nothing assigned is dynamic.
     for c in &mut syms.classes {
         for m in &mut c.members {
-            if m.ty == Ty::Unknown {
+            if matches!(m.ty, Ty::Unknown | Ty::Null) {
                 m.ty = if m.kind == SymKind::Func { Ty::Void } else { Ty::Variant };
             }
             for p in &mut m.params {
-                if p.ty == Ty::Unknown {
+                if matches!(p.ty, Ty::Unknown | Ty::Null) {
                     p.ty = Ty::Variant;
                 }
             }
         }
     }
     for _ in 0..4 {
-        if !pass(asts, syms, infer, None) {
+        if !pass(asts, syms, infer, true, None) {
             break;
         }
     }
-    pass(asts, syms, infer, Some((diags, paths)));
+    pass(asts, syms, infer, true, Some((diags, paths)));
 }
 
-fn pass(asts: &mut [Class], syms: &mut Symbols, infer: bool, mut report: Option<(&mut Diags, &[String])>) -> bool {
+fn pass(asts: &mut [Class], syms: &mut Symbols, infer: bool, settled: bool, mut report: Option<(&mut Diags, &[String])>) -> bool {
     let mut changed = false;
     for (i, ast) in asts.iter_mut().enumerate() {
         let file = syms.classes[i].file;
@@ -225,6 +229,7 @@ fn pass(asts: &mut [Class], syms: &mut Symbols, infer: bool, mut report: Option<
             returns: Ty::Unknown,
             has_await: false,
             changed: false,
+            settled,
             report: report.as_mut().map(|(d, p)| (&mut **d, p[file].as_str())),
         };
         for m in &mut ast.members {
@@ -359,6 +364,7 @@ impl Walk<'_> {
                 (ty, false)
             }
         };
+        let ty = if self.settled && ty == Ty::Null { Ty::Variant } else { ty };
         if ty != l.ty {
             self.changed = true;
             l.ty = ty.clone();
@@ -597,6 +603,17 @@ impl Walk<'_> {
                     Some(e) => self.expr(e),
                     None => return,
                 };
+                // Whoever awaits the result waits for the coroutine it comes from.
+                if let Some(e) = v
+                    && let ExprKind::Call(callee, _) = &e.kind
+                    && let Res::Member(c, n) = &callee.res
+                    && self.syms.classes[*c].get(n).is_some_and(|s| s.kind == SymKind::Func && s.coroutine)
+                {
+                    let call = std::mem::replace(e, Expr::new(e.pos, ExprKind::Null));
+                    *e = Expr::new(call.pos, ExprKind::Await(Box::new(call)));
+                    self.expr(e);
+                    self.changed = true;
+                }
                 self.returns = self.syms.join(&self.returns, &t);
             }
             _ => {}
@@ -820,6 +837,10 @@ impl Walk<'_> {
         if API.is_singleton(name)
             && let Some(c) = API.engine_class(name)
         {
+            // `EditorInterface` is not a static class like the other singletons.
+            if API.member(c, "singleton", &["property"]).is_some_and(|(o, m)| o == c && m.ty == c) {
+                return (Ty::Engine(c.to_string()), Res::Cs(format!("{c}.Singleton")));
+            }
             return (Ty::Meta(Box::new(Ty::Engine(c.to_string()))), Res::Cs(c.to_string()));
         }
         if let Some(c) = API.engine_class(name) {
@@ -863,11 +884,16 @@ impl Walk<'_> {
             };
             let ty = if kind == ApiKind::Method {
                 // GDScript's own return type keeps typed arrays and enums.
-                API.class_method_ty(API.gd_name(&owner), name).filter(|t| matches!(t, Ty::Array(_))).unwrap_or(ty)
+                API.class_method_ty(API.gd_name(&owner), name).filter(|t| matches!(t, Ty::Array(_)) && ty == Ty::untyped_array()).unwrap_or(ty)
             } else {
                 ty
             };
             return (ty, Res::Api { cs: m.name.clone(), kind, params, owner: Some(owner) });
+        }
+        // Methods of `Object` on a static class such as `ProjectSettings`.
+        if called && API.is_singleton(API.gd_name(cs)) && let Some((_, m)) = API.member("GodotObject", name, &["method"]) {
+            let params = m.params.iter().map(|p| p.ty.clone()).collect();
+            return (API.cs_ty(&m.ty), Res::Api { cs: m.name.clone(), kind: ApiKind::Method, params, owner: Some(format!("{cs}.Singleton")) });
         }
         if called {
             // `get_x()` / `set_x(v)` / `is_x()` are properties in GodotSharp.
@@ -1020,6 +1046,14 @@ impl Walk<'_> {
                             return (API.cs_ty(&m.ty), Res::Cs(cs));
                         }
                     }
+                    // `Vector3.AXIS_X` is `Vector3.Axis.X`.
+                    let enums = API.sharp.types.get(b.as_str()).into_iter().flat_map(|t| &t.enums);
+                    for (en, values) in enums {
+                        if let Some(v) = values.keys().find(|v| norm(&format!("{en}{v}")) == want) {
+                            let en = format!("{b}.{en}");
+                            return (Ty::Enum(en.clone()), Res::Cs(format!("{en}.{v}")));
+                        }
+                    }
                     if let Some(Some(t)) = API.over(API.gd_builtin_name(b), name) {
                         return (inner.as_ref().clone(), Res::Template(t.clone()));
                     }
@@ -1102,9 +1136,8 @@ impl Walk<'_> {
         let (ty, res) = match &mut callee.kind {
             ExprKind::Ident(name) => {
                 let name = name.clone();
-                if self.lookup_local(&name).is_some() {
-                    (Ty::Variant, Res::Local)
-                } else if let Some((owner, s)) = self.syms.lookup(self.class, &name)
+                // Locals can only be called with `.call()`, so this names a function.
+                if let Some((owner, s)) = self.syms.lookup(self.class, &name)
                     && s.kind == SymKind::Func
                 {
                     let (ty, res) = self.member_ref(owner, &name, true);
@@ -1191,7 +1224,6 @@ impl Walk<'_> {
             "range" => return (Ty::untyped_array(), Res::Cs("range".into())),
             "len" => return (Ty::script_int(), Res::Cs("len".into())),
             "assert" => return (Ty::Void, Res::Cs("assert".into())),
-            "get_stack" => return (Ty::untyped_array(), Res::Unmapped(name.into())),
             "int" => return (Ty::script_int(), Res::Cs("convert".into())),
             "float" => return (Ty::Float, Res::Cs("convert".into())),
             "bool" => return (Ty::Bool, Res::Cs("convert".into())),
@@ -1206,8 +1238,16 @@ impl Walk<'_> {
             let t = API.gd_ty(name);
             return (t, Res::Cs("convert".into()));
         }
+        // C# picks an overload from static types, which untyped arguments do not have.
+        if matches!(name, "abs" | "sign" | "clamp" | "lerp" | "snapped" | "wrap" | "floor" | "ceil" | "round") && tys.iter().any(Ty::is_dynamic) {
+            return (Ty::Variant, Res::Template(format!("Rt.GdStatic(\"{name}\", {{args}})")));
+        }
         if let Some(over) = API.over("@", name) {
-            let ty = API.utility_ty(name).unwrap_or(Ty::Variant);
+            let ty = match API.utility_ty(name).unwrap_or(Ty::Variant) {
+                // The C# overload for `long` returns `long`.
+                Ty::Int if matches!(name, "absi" | "maxi" | "mini" | "clampi" | "wrapi") && tys.contains(&Ty::Long) => Ty::Long,
+                ty => ty,
+            };
             return match over {
                 Some(t) => (ty, Res::Template(t.clone())),
                 None => {
@@ -1308,8 +1348,8 @@ pub fn binary_ty(syms: &Symbols, l: &Ty, op: &str, r: &Ty) -> Ty {
 pub fn builtin_class(t: &Ty) -> &str {
     match t {
         Ty::Builtin(b) => API.gd_builtin_name(b),
-        Ty::Array(_) => "Array",
-        Ty::Dict(..) => "Dictionary",
+        Ty::Array(_) | Ty::List(_) | Ty::Slice(_) => "Array",
+        Ty::Dict(..) | Ty::Map(..) => "Dictionary",
         Ty::Packed(e) => packed_name(e),
         Ty::NodePath => "NodePath",
         Ty::Meta(t) => builtin_class(t),
@@ -1362,6 +1402,8 @@ pub const REFLECTIVE: &[&str] = &[
 /// Marks members reached by name at run time, so that they are not renamed.
 pub fn mark_reflective(asts: &[Class], syms: &mut Symbols) {
     let mut names: HashSet<String> = HashSet::new();
+    // Strings handed to script code, which may look up a method or signal with them.
+    let mut passed: HashSet<String> = HashSet::new();
     let mut classes: HashSet<usize> = HashSet::new();
     for (i, ast) in asts.iter().enumerate() {
         let mut literals = Vec::new();
@@ -1378,6 +1420,21 @@ pub fn mark_reflective(asts: &[Class], syms: &mut Symbols) {
                     ExprKind::Ident(n) => (None, n.as_str()),
                     _ => return,
                 };
+                if matches!(&f.res, Res::Member(..) | Res::None) && !REFLECTIVE.contains(&name) {
+                    passed.extend(args.iter().filter_map(|a| match &a.kind {
+                        ExprKind::Str(s) | ExprKind::StrName(s) => Some(s.clone()),
+                        _ => None,
+                    }));
+                }
+                // `undo.add_do_method(self, "name")`
+                if let Res::Api { params, .. } = &f.res
+                    && !REFLECTIVE.contains(&name)
+                {
+                    passed.extend(args.iter().zip(params).filter_map(|(a, p)| match &a.kind {
+                        ExprKind::Str(s) | ExprKind::StrName(s) if p == "StringName" => Some(s.clone()),
+                        _ => None,
+                    }));
+                }
                 let callable = name == "Callable" && args.len() == 2;
                 if !callable && !REFLECTIVE.contains(&name) {
                     return;
@@ -1416,10 +1473,135 @@ pub fn mark_reflective(asts: &[Class], syms: &mut Symbols) {
     }
     for (i, c) in syms.classes.iter_mut().enumerate() {
         for m in &mut c.members {
-            if classes.contains(&i) || names.contains(&m.name) {
+            let named = matches!(m.kind, SymKind::Func | SymKind::Signal) && passed.contains(&m.name);
+            if classes.contains(&i) || names.contains(&m.name) || named {
                 m.external = true;
                 m.pinned = true;
             }
         }
     }
+}
+
+/// Methods that change a packed array without resizing it.
+fn writes_in_place(method: &str) -> bool {
+    matches!(method, "fill" | "sort" | "reverse" | "set") || method.starts_with("encode_") || method.starts_with("bswap")
+}
+
+/// How the packed array in the variable `name` is changed: (written at all, resized).
+pub fn packed_changes(syms: &Symbols, body: &[Stmt], name: &str) -> (bool, bool) {
+    let is_it = |e: &Expr| matches!(&e.kind, ExprKind::Ident(n) if n == name);
+    let (mut written, mut resized) = (false, false);
+    crate::sema::naming::visit_stmts(body, &mut |s| {
+        if let StmtKind::Assign(Expr { kind: ExprKind::Index(base, _), .. }, ..) = &s.kind {
+            written |= is_it(base);
+        }
+    });
+    crate::sema::naming::visit_block(body, &mut |e| {
+        let ExprKind::Call(callee, args) = &e.kind else { return };
+        if let ExprKind::Attr(base, method) = &callee.kind
+            && is_it(base)
+        {
+            resized |= matches!(&callee.res, Res::Template(t) if t.contains("ref {recv}"));
+            written |= writes_in_place(method);
+        }
+        if let Res::Member(c, f) = &callee.res
+            && let Some(f) = syms.classes[*c].get(f)
+        {
+            for (_, p) in args.iter().zip(&f.params).filter(|(a, _)| is_it(a)) {
+                written |= p.written;
+                resized |= p.by_ref;
+            }
+        }
+    });
+    (written || resized, resized)
+}
+
+/// Finds packed array parameters that are written to.
+fn mark_written_params(asts: &[Class], syms: &mut Symbols) {
+    let mut changed = true;
+    while std::mem::take(&mut changed) {
+        for (i, ast) in asts.iter().enumerate() {
+            for m in &ast.members {
+                let MemberKind::Func(f) = &m.kind else { continue };
+                for (at, p) in f.params.iter().enumerate() {
+                    let open = syms.classes[i].get(&f.name).and_then(|s| s.params.get(at)).is_some_and(|p| matches!(p.ty, Ty::Packed(_)) && !p.written);
+                    if open && packed_changes(syms, &f.body, &p.local.name).0
+                        && let Some(s) = syms.classes[i].get_mut(&f.name)
+                    {
+                        s.params[at].written = true;
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Finds packed array parameters that are resized, by the function itself or by one it calls.
+pub fn mark_ref_params(asts: &[Class], syms: &mut Symbols, paths: &[String], diags: &mut Diags) {
+    loop {
+        let mut found = Vec::new();
+        for (i, ast) in asts.iter().enumerate() {
+            for m in &ast.members {
+                let MemberKind::Func(f) = &m.kind else { continue };
+                let Some(sym) = syms.classes[i].get(&f.name) else { continue };
+                let open = |n: &str| {
+                    let at = f.params.iter().position(|p| p.local.name == n)?;
+                    let p = sym.params.get(at)?;
+                    (matches!(p.ty, Ty::Packed(_)) && !p.by_ref).then_some(at)
+                };
+                let mut resized = Vec::new();
+                crate::sema::naming::visit_func(f, &mut |e| {
+                    let ExprKind::Call(callee, args) = &e.kind else { return };
+                    match (&callee.kind, &callee.res) {
+                        (ExprKind::Attr(base, _), Res::Template(t)) if t.contains("ref {recv}") => {
+                            if let (ExprKind::Ident(n), Res::Local) = (&base.kind, &base.res) {
+                                resized.extend(open(n));
+                            }
+                        }
+                        (_, Res::Member(c, name)) => {
+                            let Some(target) = syms.classes[*c].get(name) else { return };
+                            for (a, p) in args.iter().zip(&target.params) {
+                                if let (true, ExprKind::Ident(n), Res::Local) = (p.by_ref, &a.kind, &a.res) {
+                                    resized.extend(open(n));
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                });
+                found.extend(resized.into_iter().map(|at| (i, f, m.pos, at)));
+            }
+        }
+        let mut changed = false;
+        for (i, f, pos, at) in found {
+            let class = &mut syms.classes[i];
+            let file = class.file;
+            let Some(sym) = class.get_mut(&f.name) else { continue };
+            let param = &f.params[at].local.name;
+            // C# has no `ref` for coroutines, lambdas' captures or methods with a given signature.
+            let mut captured = false;
+            crate::sema::naming::visit_func(f, &mut |e| {
+                if let ExprKind::Lambda(l) = &e.kind {
+                    crate::sema::naming::visit_func(l, &mut |e| captured |= matches!(&e.kind, ExprKind::Ident(n) if n == param));
+                }
+            });
+            let mut assigned = HashSet::new();
+            crate::emit::csharp::assigned_locals(&f.body, &mut assigned);
+            let called = sym.engine_called || sym.signal_handler || sym.external;
+            if captured || assigned.contains(param) || called || sym.coroutine || sym.engine_virtual || sym.overrides || sym.overridden {
+                let message = format!("`{}` resizes its packed array parameter `{param}`, which its callers do not see in C#", f.name);
+                if !diags.0.iter().any(|d| d.message == message) {
+                    diags.warn(&paths[file], pos, "GD2CS007", message);
+                }
+                continue;
+            }
+            sym.params[at].by_ref = true;
+            changed = true;
+        }
+        if !changed {
+            break;
+        }
+    }
+    mark_written_params(asts, syms);
 }

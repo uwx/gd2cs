@@ -13,7 +13,7 @@ use sema::types::Ty;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-const RUNTIME: &str = include_str!("../runtime/Gd2CsRuntime.cs");
+pub(crate) const RUNTIME: &str = include_str!("../runtime/Gd2CsRuntime.cs");
 
 #[derive(Debug, Clone, Default)]
 pub struct Options {
@@ -79,6 +79,7 @@ pub fn convert(opts: &Options) -> Result<Report> {
     sema::infer::analyze(asts, syms, infer, &paths, &mut Diags::default());
     sema::infer::mark_reflective(asts, syms);
     sema::infer::analyze(asts, syms, infer, &paths, &mut diags);
+    sema::infer::mark_ref_params(asts, syms, &paths, &mut diags);
     sema::naming::name_classes(asts, syms, &stems);
     sema::naming::name_members(syms, opts.rename_referenced, &paths, &mut diags);
     let records = if opts.lower { sema::escape::lower(asts, syms, &paths, &mut diags) } else { Vec::new() };
@@ -107,6 +108,7 @@ pub fn convert(opts: &Options) -> Result<Report> {
             in_static: false,
             accessor_of: None,
             uses_runtime: false,
+            after: Vec::new(),
         };
         let (code, runtime) = emitter.file(class);
         uses_runtime |= runtime;
@@ -127,7 +129,9 @@ pub fn convert(opts: &Options) -> Result<Report> {
     if !records.is_empty() {
         extra.push(("Gd2CsTypes.cs".into(), record_types(&project, &records)));
     }
-    project::output::write_project(&project, &opts.output, &generated, &extra)?;
+    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    let uses_editor = generated.values().any(|code| code.split(|c| !is_word(c)).any(|w| sema::api::API.is_editor_type(w)));
+    project::output::write_project(&project, &opts.output, uses_editor, &generated, &extra, &mut diags)?;
     diags.0.sort_by(|a, b| (&a.path, a.line, a.col).cmp(&(&b.path, b.line, b.col)));
     std::fs::create_dir_all(&opts.output)?;
     std::fs::write(opts.output.join("gd2cs-report.json"), serde_json::to_string_pretty(&diags.0)?)?;
@@ -159,6 +163,7 @@ fn namer<'a>(
         in_static: false,
         accessor_of: None,
         uses_runtime: false,
+        after: Vec::new(),
     }
 }
 
