@@ -113,3 +113,7 @@ The command exits with status 0 on success, 1 if the conversion has errors, and 
 - Testing covers small sample projects, Godot's Dodge the Creeps demo, and the PoiBuilder editor plugin with its test suite. A successful build does not guarantee that your game behaves as it did before, so test it thoroughly.
 
 Keep your project under version control or keep a backup while you move to the C# version.
+
+## License
+
+[MIT](LICENSE)
