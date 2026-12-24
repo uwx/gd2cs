@@ -6,7 +6,6 @@
 // 9:1 warning GD2CS005: `engine` stays a Godot collection: it reaches an engine API, builtin function or dynamic call
 // 10:1 warning GD2CS005: `mixed` stays a Godot collection: it has mixed element types
 // 11:1 warning GD2CS005: `iterated_and_erased` stays a Godot collection: it is iterated and erased from, so insertion order matters
-// 12:1 warning GD2CS005: `nested` stays a Godot collection: it holds other collections
 using Godot;
 using System.Threading.Tasks;
 
@@ -22,7 +21,7 @@ public partial class In : Node
     public Godot.Collections.Array Engine = new Godot.Collections.Array { 5 };
     public Godot.Collections.Array Mixed = new Godot.Collections.Array { 1, "a" };
     public Godot.Collections.Dictionary IteratedAndErased = new Godot.Collections.Dictionary();
-    public Godot.Collections.Array Nested = new Godot.Collections.Array { new Godot.Collections.Array { 1 } };
+    public long[][] Nested = new long[][] { new long[] { 1 } };
 
     public override void _Ready()
     {

@@ -190,9 +190,17 @@ fn record_types(project: &project::load::Project, records: &[sema::escape::Recor
     let names = namer(project, records, &arities, &mut diags);
     let mut out = String::from("using Godot;\n");
     for r in records {
-        let fields: Vec<(String, &String)> = r.fields.iter().map(|f| (names.type_name(&f.2), &f.1)).collect();
+        let fields: Vec<(String, &String)> = r
+            .fields
+            .iter()
+            .map(|f| {
+                let nullable = f.optional && sema::escape::is_cs_struct(&f.ty, records);
+                (names.type_name(&f.ty) + if nullable { "?" } else { "" }, &f.name)
+            })
+            .collect();
         if r.is_struct {
-            let list: Vec<String> = fields.iter().map(|(t, n)| format!("{t} {n}")).collect();
+            let list: Vec<String> =
+                fields.iter().zip(&r.fields).map(|((t, n), f)| if f.optional { format!("{t} {n} = null") } else { format!("{t} {n}") }).collect();
             out.push_str(&format!("\npublic readonly record struct {}({});\n", r.name, list.join(", ")));
         } else {
             out.push_str(&format!("\npublic sealed class {}\n{{\n", r.name));

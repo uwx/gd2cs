@@ -16,6 +16,23 @@ pub fn is_literal(e: &Expr) -> bool {
     }
 }
 
+/// The typed array in `x as Array[T]`, which parses as an index expression.
+fn cast_type(e: &Expr) -> Option<TypeRef> {
+    fn name(e: &Expr) -> Option<String> {
+        match &e.kind {
+            ExprKind::Ident(n) => Some(n.clone()),
+            ExprKind::Attr(b, n) => Some(format!("{}.{n}", name(b)?)),
+            _ => None,
+        }
+    }
+    match &e.kind {
+        ExprKind::Index(base, t) if matches!(&base.kind, ExprKind::Ident(n) if n == "Array") => {
+            Some(TypeRef::Named("Array".into(), vec![TypeRef::Named(name(t)?, Vec::new())]))
+        }
+        _ => None,
+    }
+}
+
 /// Registers members of every class. `asts[i]` belongs to `syms.classes[i]`.
 pub fn declare(asts: &[Class], syms: &mut Symbols) {
     for (i, ast) in asts.iter().enumerate() {
@@ -699,7 +716,13 @@ impl Walk<'_> {
             }
             ExprKind::Binary(l, op, r) => {
                 let lt = self.expr(l);
-                let rt = self.expr(r);
+                let rt = match cast_type(r) {
+                    Some(t) if op == "as" => {
+                        r.ty = Ty::Meta(Box::new(self.syms.type_ref(self.class, &t)));
+                        r.ty.clone()
+                    }
+                    _ => self.expr(r),
+                };
                 match op.as_str() {
                     "as" => match rt {
                         Ty::Meta(t) => *t,

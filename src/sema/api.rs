@@ -246,8 +246,8 @@ impl Api {
         match cs {
             "void" => Ty::Void,
             "bool" => Ty::Bool,
-            "int" | "uint" | "byte" | "sbyte" | "short" | "ushort" => Ty::Int,
-            "long" | "ulong" => Ty::Long,
+            "int" | "byte" | "sbyte" | "short" | "ushort" => Ty::Int,
+            "long" | "ulong" | "uint" => Ty::Long,
             "float" | "double" => Ty::Float,
             "string" => Ty::String,
             "StringName" => Ty::StringName,

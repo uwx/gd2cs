@@ -2,6 +2,7 @@
 
 use super::csharp::{Emitter, enum_value_cs, falls_through};
 use crate::sema::api::API;
+use crate::sema::escape::{Field, is_cs_struct};
 use crate::sema::infer::{REFLECTIVE, builtin_class, parse_int};
 use crate::sema::naming::{self, escape};
 use crate::sema::symbols::SymKind;
@@ -299,7 +300,7 @@ impl Emitter<'_> {
         let parts: Vec<String> = match ty {
             Ty::Record(r) => {
                 let records = self.records;
-                items.iter().zip(&records[*r].fields).map(|(i, f)| format!("{} = {}", f.1, self.value(i, &f.2))).collect()
+                items.iter().zip(&records[*r].fields).map(|(i, f)| format!("{} = {}", f.name, self.value(i, &f.ty))).collect()
             }
             _ => items.iter().map(|i| self.element(i, &elem, matches!(ty, Ty::Packed(_)))).collect(),
         };
@@ -318,12 +319,12 @@ impl Emitter<'_> {
             let records = self.records;
             let record = &records[*r];
             let mut parts = Vec::new();
-            for (gd, cs, fty) in &record.fields {
-                let v = pairs.iter().find(|(k, _)| matches!(&k.kind, ExprKind::Str(s) | ExprKind::StrName(s) if s == gd));
-                if let Some((_, v)) = v {
-                    let v = self.value(v, fty);
-                    parts.push(if record.is_struct { format!("{cs}: {v}") } else { format!("{cs} = {v}") });
-                }
+            // In source order, in which the values are evaluated.
+            for (k, v) in pairs {
+                let (ExprKind::Str(k) | ExprKind::StrName(k)) = &k.kind else { continue };
+                let Some(Field { name: cs, ty, .. }) = record.field(k) else { continue };
+                let v = self.value(v, ty);
+                parts.push(if record.is_struct { format!("{cs}: {v}") } else { format!("{cs} = {v}") });
             }
             return if record.is_struct {
                 format!("new {tn}({})", parts.join(", "))
@@ -547,8 +548,7 @@ impl Emitter<'_> {
     fn attr(&mut self, e: &Expr, base: &Expr, name: &str) -> String {
         if let Ty::Record(r) = base.ty {
             let recv = self.receiver(base);
-            let field = self.records[r].field(name);
-            return format!("{recv}.{field}");
+            return self.record_field(&recv, r, name);
         }
         match &e.res {
             Res::Member(c, n) => {
@@ -585,6 +585,37 @@ impl Emitter<'_> {
         }
     }
 
+    /// Reads a field the record has. A missing one is an error, as in GDScript.
+    fn record_field(&self, recv: &str, r: usize, key: &str) -> String {
+        let Some(f) = self.records[r].field(key) else { return format!("{recv}.{}", naming::pascal(key)) };
+        let value = if f.optional && is_cs_struct(&f.ty, self.records) { ".Value" } else { "" };
+        format!("{recv}.{}{value}", f.name)
+    }
+
+    /// A field as the target of an assignment.
+    pub fn record_target(&mut self, base: &Expr, r: usize, target: &Expr) -> String {
+        let recv = self.receiver(base);
+        let key = match &target.kind {
+            ExprKind::Attr(_, k) => k,
+            ExprKind::Index(_, i) => match &i.kind {
+                ExprKind::Str(k) | ExprKind::StrName(k) | ExprKind::Int(k) => k,
+                _ => unreachable!("records are only indexed with literals"),
+            },
+            _ => unreachable!("a record field is an attribute or an index"),
+        };
+        match self.records[r].field(key) {
+            Some(f) => format!("{recv}.{}", f.name),
+            None => format!("{recv}.{}", naming::pascal(key)),
+        }
+    }
+
+    fn record_has(&self, recv: &str, r: usize, key: &str) -> String {
+        match self.records[r].field(key) {
+            Some(f) if f.optional => format!("{recv}.{} != null", f.name),
+            f => f.is_some().to_string(),
+        }
+    }
+
     fn index(&mut self, e: &Expr, base: &Expr, idx: &Expr) -> String {
         let recv = self.receiver(base);
         if let Ty::Record(r) = base.ty {
@@ -592,8 +623,7 @@ impl Emitter<'_> {
                 ExprKind::Str(s) | ExprKind::StrName(s) | ExprKind::Int(s) => s.clone(),
                 _ => String::new(),
             };
-            let field = self.records[r].field(&key);
-            return format!("{recv}.{field}");
+            return self.record_field(&recv, r, &key);
         }
         // A negative literal counts from the end.
         let from_end = match &idx.kind {
@@ -675,8 +705,13 @@ impl Emitter<'_> {
                 return if op == "is" { format!("({test})") } else { format!("!({test})") };
             }
             "in" | "not in" => {
-                let needle = self.expr(a);
                 let not = if op == "in" { "" } else { "!" };
+                if let (Ty::Record(r), ExprKind::Str(k) | ExprKind::StrName(k)) = (&b.ty, &a.kind) {
+                    let recv = self.receiver(b);
+                    let test = self.record_has(&recv, *r, k);
+                    return if not.is_empty() { test } else { format!("!{}", paren(test)) };
+                }
+                let needle = self.expr(a);
                 let test = match &b.ty {
                     Ty::Array(t) | Ty::List(t) => {
                         let t = (**t).clone();
@@ -815,17 +850,13 @@ impl Emitter<'_> {
         let want = API.cs_ty(p);
         match want {
             Ty::Unknown => self.expr(arg),
-            Ty::Int if matches!(p, "uint") => {
-                let code = self.value(arg, &Ty::Int);
-                format!("(uint){}", paren(code))
-            }
             Ty::Int if matches!(p, "byte" | "sbyte" | "short" | "ushort") => {
                 let code = self.value(arg, &Ty::Int);
                 format!("({p}){}", paren(code))
             }
-            Ty::Long if p == "ulong" => {
+            Ty::Long if matches!(p, "ulong" | "uint") => {
                 let code = self.value(arg, &Ty::Long);
-                format!("(ulong){}", paren(code))
+                format!("({p}){}", paren(code))
             }
             _ => self.value(arg, &want),
         }
@@ -929,9 +960,23 @@ impl Emitter<'_> {
             }
             if matches!(base.ty, Ty::Record(_)) {
                 let code = self.receiver(base);
-                // Every literal of the group has the key, so the default is never used.
-                if let ("get", Ty::Record(r), Some(ExprKind::Str(k) | ExprKind::StrName(k))) = (name, &base.ty, args.first().map(|a| &a.kind)) {
-                    return format!("{code}.{}", self.records[*r].field(k));
+                if let (Ty::Record(r), Some(ExprKind::Str(k) | ExprKind::StrName(k))) = (&base.ty, args.first().map(|a| &a.kind)) {
+                    let records = self.records;
+                    match (name, records[*r].field(k)) {
+                        ("get", Some(f)) if f.optional => {
+                            return match args.get(1) {
+                                Some(d) if !matches!(d.kind, ExprKind::Null) => {
+                                    let d = self.value(d, &f.ty);
+                                    format!("({code}.{} ?? {})", f.name, paren(d))
+                                }
+                                _ => format!("{code}.{}", f.name),
+                            };
+                        }
+                        // Every literal of the group has the key, so the default is never used.
+                        ("get", Some(f)) => return format!("{code}.{}", f.name),
+                        ("has", _) => return self.record_has(&code, *r, k),
+                        _ => {}
+                    }
                 }
                 self.diags.error(self.path, callee.pos, "GD2CS002", format!("`{name}` on a lowered record"));
                 return code;

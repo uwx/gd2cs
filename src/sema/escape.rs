@@ -15,13 +15,31 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 pub struct Record {
     pub name: String,
     pub is_struct: bool,
-    /// (GDScript key, C# field, type)
-    pub fields: Vec<(String, String, Ty)>,
+    pub fields: Vec<Field>,
+}
+
+pub struct Field {
+    /// GDScript key.
+    pub key: String,
+    /// C# name.
+    pub name: String,
+    pub ty: Ty,
+    /// Only some of the literals have the key; `null` when it is missing.
+    pub optional: bool,
 }
 
 impl Record {
-    pub fn field(&self, key: &str) -> String {
-        self.fields.iter().find(|f| f.0 == key).map(|f| f.1.clone()).unwrap_or_else(|| pascal(key))
+    pub fn field(&self, key: &str) -> Option<&Field> {
+        self.fields.iter().find(|f| f.key == key)
+    }
+}
+
+/// Whether C# stores this type by value, so that "missing" needs `Nullable<T>`.
+pub fn is_cs_struct(t: &Ty, records: &[Record]) -> bool {
+    match t {
+        Ty::Bool | Ty::Int | Ty::Long | Ty::Float | Ty::Enum(_) | Ty::Builtin(_) | Ty::Variant => true,
+        Ty::Record(r) => records[*r].is_struct,
+        _ => false,
     }
 }
 
@@ -31,6 +49,8 @@ enum Key {
     Param(usize, String, usize),
     Return(usize, String),
     Local(usize, u32, u32),
+    /// The result of a cast.
+    Cast(usize, u32, u32),
 }
 
 #[derive(Default, Clone)]
@@ -39,8 +59,27 @@ struct Facts {
     /// (file path, position, variable) of the first declaration.
     origin: Option<(usize, Pos, String)>,
     rejected: Option<String>,
+    /// Why the declarations of the group cannot share a C# type.
+    conflict: Option<String>,
+    /// Type of the elements that are not collections.
     elem: Ty,
     key: Ty,
+    /// The Godot type, for when the group stays a Godot collection.
+    kept: Ty,
+    /// Group of the elements that are collections.
+    inner: Option<usize>,
+    /// The same for elements with a literal key, while the group may become a record.
+    inners: BTreeMap<String, usize>,
+    /// The group cannot be a record, so all its elements are one group.
+    uniform: bool,
+    /// Elements are compared by value.
+    compares: bool,
+    /// Types of `get` defaults, by key.
+    defaults: BTreeMap<String, Ty>,
+    /// Keys modified with a compound operator.
+    compound: BTreeSet<String>,
+    /// Keys tested with `has`.
+    tested: BTreeSet<String>,
     /// Key and element types written in the source (`Array[T]`), which the values convert to.
     declared: Option<(Ty, Ty)>,
     resizes: bool,
@@ -70,6 +109,58 @@ impl Facts {
     fn key_ty(&self) -> Ty {
         self.declared.as_ref().map(|d| &d.0).unwrap_or(&self.key).clone()
     }
+
+    fn nested(&self) -> bool {
+        self.inner.is_some() || !self.inners.is_empty()
+    }
+
+    /// Whether collections are stored next to other values.
+    fn mixed(&self) -> bool {
+        self.nested() && !matches!(self.elem, Ty::Unknown)
+    }
+
+    fn keys(&self) -> BTreeSet<&String> {
+        self.shapes.iter().flatten().collect()
+    }
+
+    /// A fixed set of literal keys: becomes a record.
+    fn is_record(&self) -> bool {
+        if self.declared.is_some() || self.uniform || self.computed || self.collection_use || self.iterated || self.shapes.is_empty() {
+            return false;
+        }
+        if self.dict {
+            let keys = self.keys();
+            return !self.erases
+                && !self.empty
+                && keys.iter().all(|k| identifier(k))
+                && self.used_keys.iter().chain(&self.tested).all(|k| keys.contains(k));
+        }
+        let len = self.shapes.first().map_or(0, Vec::len);
+        (self.elem == Ty::Variant || self.mixed())
+            && self.shapes.len() == 1
+            && !self.resizes
+            && len > 0
+            && self.used_keys.iter().all(|k| k.parse::<usize>().is_ok_and(|i| i < len))
+    }
+
+    /// Forgets how the group is used but not what flows into it, before walking the project again.
+    fn forget_uses(&mut self) {
+        *self = Facts {
+            dict: self.dict,
+            origin: self.origin.take(),
+            elem: std::mem::take(&mut self.elem),
+            key: std::mem::take(&mut self.key),
+            kept: std::mem::take(&mut self.kept),
+            inner: self.inner,
+            inners: std::mem::take(&mut self.inners),
+            uniform: self.uniform,
+            declared: self.declared.take(),
+            fields: std::mem::take(&mut self.fields),
+            // Conflicts between declarations are found when groups meet, which happens once.
+            conflict: self.conflict.take(),
+            ..Facts::default()
+        };
+    }
 }
 
 #[derive(Default)]
@@ -77,6 +168,8 @@ struct Graph {
     parent: Vec<usize>,
     facts: Vec<Facts>,
     slots: HashMap<Key, usize>,
+    /// Groups were linked during the current walk.
+    merged: bool,
 }
 
 impl Graph {
@@ -103,45 +196,136 @@ impl Graph {
     }
 
     fn union(&mut self, syms: &Symbols, a: usize, b: usize) {
-        let (a, b) = (self.find(a), self.find(b));
-        if a == b {
-            return;
-        }
-        let other = std::mem::take(&mut self.facts[b]);
-        self.parent[b] = a;
-        let f = &mut self.facts[a];
-        if f.dict != other.dict {
-            f.rejected.get_or_insert_with(|| "mixes arrays and dictionaries".into());
-        }
-        // Report the earliest declaration.
-        f.origin = match (f.origin.take(), other.origin) {
-            (Some(x), Some(y)) => Some(if (x.0, x.1.line) <= (y.0, y.1.line) { x } else { y }),
-            (x, y) => x.or(y),
-        };
-        f.rejected = f.rejected.take().or(other.rejected);
-        f.elem = syms.join(&f.elem, &other.elem);
-        f.key = syms.join(&f.key, &other.key);
-        f.declared = match (f.declared.take(), other.declared) {
-            (Some(x), Some(y)) if x != y => {
-                f.rejected.get_or_insert_with(|| "is declared with different element types".into());
-                Some(x)
+        let mut pending = vec![(a, b)];
+        while let Some((a, b)) = pending.pop() {
+            let (a, b) = (self.find(a), self.find(b));
+            if a == b {
+                continue;
             }
-            (x, y) => x.or(y),
-        };
-        f.resizes |= other.resizes;
-        f.iterated |= other.iterated;
-        f.erases |= other.erases;
-        f.computed |= other.computed;
-        f.mutated |= other.mutated;
-        f.collection_use |= other.collection_use;
-        f.used_keys.extend(other.used_keys);
-        f.shapes.extend(other.shapes);
-        f.empty |= other.empty;
-        f.element_called |= other.element_called;
-        for (k, t) in other.fields {
-            let e = f.fields.entry(k).or_default();
-            *e = syms.join(e, &t);
+            self.merged = true;
+            let other = std::mem::take(&mut self.facts[b]);
+            self.parent[b] = a;
+            let f = &mut self.facts[a];
+            f.conflict = f.conflict.take().or(other.conflict);
+            if f.dict != other.dict {
+                f.conflict.get_or_insert_with(|| "mixes arrays and dictionaries".into());
+            }
+            // Report the earliest declaration.
+            f.origin = match (f.origin.take(), other.origin) {
+                (Some(x), Some(y)) => Some(if (x.0, x.1.line) <= (y.0, y.1.line) { x } else { y }),
+                (x, y) => x.or(y),
+            };
+            f.rejected = f.rejected.take().or(other.rejected);
+            f.elem = syms.join(&f.elem, &other.elem);
+            f.key = syms.join(&f.key, &other.key);
+            f.kept = syms.join(&f.kept, &other.kept);
+            f.declared = match (f.declared.take(), other.declared) {
+                (Some(x), Some(y)) if x != y => {
+                    f.conflict.get_or_insert_with(|| "is declared with different element types".into());
+                    Some(x)
+                }
+                (x, y) => x.or(y),
+            };
+            f.resizes |= other.resizes;
+            f.iterated |= other.iterated;
+            f.erases |= other.erases;
+            f.computed |= other.computed;
+            f.mutated |= other.mutated;
+            f.collection_use |= other.collection_use;
+            f.compares |= other.compares;
+            f.uniform |= other.uniform;
+            f.used_keys.extend(other.used_keys);
+            f.compound.extend(other.compound);
+            f.tested.extend(other.tested);
+            f.shapes.extend(other.shapes);
+            f.empty |= other.empty;
+            f.element_called |= other.element_called;
+            for (k, t) in other.fields {
+                let e = f.fields.entry(k).or_default();
+                *e = syms.join(e, &t);
+            }
+            for (k, t) in other.defaults {
+                let e = f.defaults.entry(k).or_default();
+                *e = syms.join(e, &t);
+            }
+            match (f.inner, other.inner) {
+                (Some(x), Some(y)) => pending.push((x, y)),
+                (x, y) => f.inner = x.or(y),
+            }
+            for (k, n) in other.inners {
+                match f.inners.get(&k) {
+                    Some(m) => pending.push((*m, n)),
+                    None => {
+                        f.inners.insert(k, n);
+                    }
+                }
+            }
         }
+    }
+
+    /// The group of the collections stored in `n`, under `key` if it is a literal.
+    fn child(&mut self, n: usize, key: Option<&str>) -> Option<usize> {
+        let f = self.at(n);
+        key.and_then(|k| f.inners.get(k)).copied().or(f.inner)
+    }
+
+    fn add_child(&mut self, syms: &Symbols, n: usize, key: Option<&str>, child: usize) {
+        let f = self.at(n);
+        let old = match key {
+            Some(k) if !f.uniform => f.inners.insert(k.to_string(), child),
+            _ => f.inner.replace(child),
+        };
+        if let Some(old) = old {
+            self.union(syms, old, child);
+        } else {
+            self.merged = true;
+        }
+    }
+
+    /// Makes the elements of every group that cannot be a record one group.
+    fn unify_elements(&mut self, syms: &Symbols) {
+        for n in 0..self.parent.len() {
+            if self.find(n) != n || self.facts[n].is_record() {
+                continue;
+            }
+            self.facts[n].uniform = true;
+            for (_, c) in std::mem::take(&mut self.facts[n].inners) {
+                self.add_child(syms, n, None, c);
+            }
+        }
+    }
+
+    /// Keeps the content of a kept collection, which must be Godot collections too.
+    fn propagate(&mut self) {
+        let mut pending: Vec<usize> = (0..self.parent.len()).filter(|n| self.find(*n) == *n && self.facts[*n].rejected.is_some()).collect();
+        while let Some(n) = pending.pop() {
+            let children: Vec<usize> = self.facts[n].inner.iter().chain(self.facts[n].inners.values()).copied().collect();
+            for c in children {
+                let c = self.find(c);
+                if self.facts[c].rejected.is_none() {
+                    self.reject(c, "is stored inside a collection that stays a Godot collection");
+                    pending.push(c);
+                }
+            }
+        }
+    }
+
+    /// Whether `n` contains itself, for which there is no C# type.
+    fn is_recursive(&self, n: usize) -> bool {
+        let mut seen = BTreeSet::new();
+        let mut pending = vec![n];
+        while let Some(m) = pending.pop() {
+            for c in self.facts[m].inner.iter().chain(self.facts[m].inners.values()) {
+                let c = self.find(*c);
+                if c == n {
+                    return true;
+                }
+                if seen.insert(c) {
+                    pending.push(c);
+                }
+            }
+        }
+        false
     }
 }
 
@@ -164,7 +348,7 @@ struct Walk<'a> {
     records: &'a [Record],
     class: usize,
     func: String,
-    scopes: Vec<HashMap<String, (usize, Ty)>>,
+    scopes: Vec<HashMap<String, usize>>,
     /// Literal nodes are numbered in visit order, identically in both passes.
     literals: Vec<usize>,
     next_literal: usize,
@@ -187,25 +371,50 @@ impl Walk<'_> {
     }
 
     fn slot(&mut self, key: Key, ty: &Ty, name: &str, pos: Pos) -> Option<usize> {
-        let dict = matches!(ty, Ty::Dict(..) | Ty::Map(..) | Ty::Record(_));
-        if !is_coll(ty) {
-            return None;
-        }
         if let Some(n) = self.g.slots.get(&key) {
             return Some(*n);
         }
-        let n = self.g.node(dict);
+        if !is_coll(ty) {
+            return None;
+        }
+        let n = self.typed_node(ty);
         self.g.slots.insert(key, n);
         let class = self.class;
-        let f = self.g.at(n);
-        f.origin = Some((class, pos, name.to_string()));
-        // A declared element type is a fact about the group.
-        match ty {
-            Ty::Array(e) if !e.is_dynamic() => f.declared = Some((Ty::Unknown, (**e).clone())),
-            Ty::Dict(k, v) if !v.is_dynamic() => f.declared = Some(((**k).clone(), (**v).clone())),
-            _ => {}
-        }
+        self.g.at(n).origin = Some((class, pos, name.to_string()));
         Some(n)
+    }
+
+    /// A group with the facts its Godot type declares.
+    fn typed_node(&mut self, ty: &Ty) -> usize {
+        let n = self.g.node(matches!(ty, Ty::Dict(..) | Ty::Map(..) | Ty::Record(_)));
+        self.g.at(n).kept = ty.clone();
+        let elem = match ty {
+            Ty::Array(e) if !e.is_dynamic() => (Ty::Unknown, (**e).clone()),
+            Ty::Dict(k, v) if !v.is_dynamic() => ((**k).clone(), (**v).clone()),
+            _ => return n,
+        };
+        if is_coll(&elem.1) {
+            let c = self.typed_node(&elem.1);
+            let f = self.g.at(n);
+            f.inner = Some(c);
+            f.uniform = true;
+            f.key = elem.0;
+        } else {
+            self.g.at(n).declared = Some(elem);
+        }
+        n
+    }
+
+    /// The group of a declaration without a type, when the value it starts with is a collection.
+    fn adopt(&mut self, key: Key, name: &str, pos: Pos, from: usize) -> usize {
+        if let Some(n) = self.g.slots.get(&key) {
+            return *n;
+        }
+        let from = self.g.find(from);
+        let n = self.g.node(self.g.facts[from].dict);
+        self.g.slots.insert(key, n);
+        self.g.at(n).origin = Some((self.class, pos, name.to_string()));
+        n
     }
 
     fn escape(&mut self, e: &mut Expr, why: &str) {
@@ -226,14 +435,42 @@ impl Walk<'_> {
         }
     }
 
-    fn element(&mut self, n: usize, value: &mut Expr) {
-        if let Some(inner) = self.flow(value) {
-            self.g.reject(inner, "is stored inside another collection");
+    /// `value` is stored in the collection `n`.
+    fn element(&mut self, n: usize, key: Option<&str>, value: &mut Expr) {
+        let inner = self.flow(value).or_else(|| {
+            is_coll(&value.ty).then(|| {
+                let key = Key::Cast(self.class, value.pos.line, value.pos.col);
+                let c = match self.g.slots.get(&key) {
+                    Some(c) => *c,
+                    None => {
+                        let c = self.typed_node(&value.ty);
+                        self.g.slots.insert(key, c);
+                        c
+                    }
+                };
+                self.g.reject(c, "receives a collection created by the engine or dynamic code");
+                c
+            })
+        });
+        if let Some(c) = inner {
+            if self.g.child(n, key).map(|x| self.g.find(x)) != Some(self.g.find(c)) {
+                self.g.add_child(self.syms, n, key, c);
+            }
+            return;
+        }
+        if matches!(value.kind, ExprKind::Null)
+            && let Some(c) = self.g.child(n, key)
+        {
+            self.g.reject(c, "is compared with or set to null");
         }
         if self.g.find(n) != self.source_of(value) {
             let t = value.ty.clone();
             let f = self.g.at(n);
             f.elem = self.syms.join(&f.elem, &t);
+            if let Some(key) = key {
+                let e = f.fields.entry(key.to_string()).or_default();
+                *e = self.syms.join(e, &t);
+            }
         }
     }
 
@@ -269,9 +506,12 @@ impl Walk<'_> {
 
     /// The type of reading `key` from a group.
     fn read_ty(&mut self, n: usize, key: Option<&str>) -> Ty {
+        if let Some(c) = self.g.child(n, key) {
+            return self.decision(c).unwrap_or_else(|| self.g.at(c).kept.clone());
+        }
         match self.decision(n) {
             Some(Ty::Record(r)) => {
-                key.and_then(|k| self.records[r].fields.iter().find(|f| f.0 == k)).map(|f| f.2.clone()).unwrap_or(Ty::Variant)
+                key.and_then(|k| self.records[r].field(k)).map(|f| f.ty.clone()).unwrap_or(Ty::Variant)
             }
             Some(Ty::List(e) | Ty::Slice(e) | Ty::Map(_, e)) => *e,
             _ => {
@@ -302,40 +542,59 @@ impl Walk<'_> {
         node
     }
 
+    fn keep(&mut self, n: usize, ty: &Ty) {
+        if is_coll(ty) && self.decided.is_none() {
+            let f = self.g.at(n);
+            f.kept = self.syms.join(&f.kept, ty);
+        }
+    }
+
     fn flow_inner(&mut self, e: &mut Expr) -> Option<usize> {
+        // `[] as Array[T]` is the literal with a declared type.
+        if let ExprKind::Binary(a, op, _) = &mut e.kind
+            && op == "as"
+            && is_coll(&e.ty)
+        {
+            let from = self.flow(a);
+            let key = Key::Cast(self.class, e.pos.line, e.pos.col);
+            let n = self.slot(key, &e.ty.clone(), "", e.pos)?;
+            self.g.at(n).origin = None;
+            match from {
+                Some(from) => self.g.union(self.syms, n, from),
+                None => self.g.reject(n, "receives a collection created by the engine or dynamic code"),
+            }
+            if self.decision(n).is_some() {
+                *e = std::mem::replace(a, Expr::new(e.pos, ExprKind::Null));
+            }
+            return Some(n);
+        }
         match &mut e.kind {
             ExprKind::Array(items) => {
                 let n = self.literal(false);
                 let len = items.len();
                 self.g.at(n).shapes.insert((0..len).map(|i| i.to_string()).collect());
+                self.keep(n, &e.ty);
                 for (i, item) in items.iter_mut().enumerate() {
-                    self.element(n, item);
-                    let t = item.ty.clone();
-                    let f = self.g.at(n).fields.entry(i.to_string()).or_default();
-                    *f = self.syms.join(f, &t);
+                    self.element(n, Some(&i.to_string()), item);
                 }
                 Some(n)
             }
             ExprKind::Dict(pairs) => {
                 let n = self.literal(true);
                 let mut shape = Vec::new();
+                self.keep(n, &e.ty);
                 for (k, v) in pairs.iter_mut() {
                     self.escape(k, "is used as a key");
-                    self.element(n, v);
-                    let kt = k.ty.clone();
-                    let vt = v.ty.clone();
                     let key = match &k.kind {
                         ExprKind::Str(s) | ExprKind::StrName(s) => Some(s.clone()),
                         _ => None,
                     };
+                    self.element(n, key.as_deref(), v);
+                    let kt = k.ty.clone();
                     let f = self.g.at(n);
                     f.key = self.syms.join(&f.key, &kt);
                     match key {
-                        Some(key) => {
-                            shape.push(key.clone());
-                            let t = f.fields.entry(key).or_default();
-                            *t = self.syms.join(t, &vt);
-                        }
+                        Some(key) => shape.push(key),
                         None => f.computed = true,
                     }
                 }
@@ -354,7 +613,7 @@ impl Walk<'_> {
                         e.ty = t.clone();
                     }
                     let name = name.clone();
-                    self.scopes.iter().rev().find_map(|s| s.get(&name)).map(|s| s.0)
+                    self.scopes.iter().rev().find_map(|s| s.get(&name)).copied()
                 }
                 Res::Member(c, n) => {
                     let (c, n) = (*c, n.clone());
@@ -370,9 +629,13 @@ impl Walk<'_> {
                 }
                 let name = name.clone();
                 if let Some(n) = self.flow(base) {
-                    if self.g.at(n).dict && matches!(e.res, Res::Template(_)) {
+                    if self.g.at(n).dict && matches!(e.res, Res::None | Res::Template(_)) {
                         self.g.at(n).used_keys.insert(name.clone());
                         self.retype(n, Some(&name), &mut e.ty);
+                        if matches!(self.decision(n), Some(Ty::Map(..))) {
+                            e.res = Res::Template(format!("{{recv}}[{}]", crate::syntax::strings::encode(&name)));
+                        }
+                        return self.g.child(n, Some(&name));
                     } else {
                         self.g.reject(n, "has a member accessed");
                     }
@@ -385,6 +648,7 @@ impl Walk<'_> {
                         self.access(n, idx);
                         let key = literal_key(idx);
                         self.retype(n, key.as_deref(), &mut e.ty);
+                        return self.g.child(n, key.as_deref());
                     }
                     None => self.escape(idx, "is used as an index"),
                 }
@@ -398,11 +662,14 @@ impl Walk<'_> {
                         if let Some(n) = needle {
                             self.g.reject(n, "is searched for");
                         }
-                        if let Some(n) = self.flow(b)
+                        let hay = self.flow(b);
+                        if let Some(n) = hay {
+                            self.g.at(n).compares |= !self.g.at(n).dict;
+                        }
+                        if let Some(n) = hay
                             && self.g.at(n).dict
                         {
-                            self.access(n, a);
-                            self.g.at(n).collection_use = true;
+                            self.test(n, a);
                         }
                     }
                     "and" | "or" => {
@@ -553,10 +820,30 @@ impl Walk<'_> {
         None
     }
 
+    /// `key in n` or `n.has(key)`.
+    fn test(&mut self, n: usize, key: &mut Expr) {
+        match &key.kind {
+            ExprKind::Str(s) | ExprKind::StrName(s) => {
+                let s = s.clone();
+                let t = key.ty.clone();
+                let f = self.g.at(n);
+                f.key = self.syms.join(&f.key, &t);
+                f.tested.insert(s);
+            }
+            _ => {
+                self.access(n, key);
+                self.g.at(n).collection_use = true;
+            }
+        }
+    }
+
     /// A method on a tracked collection.
     fn method(&mut self, n: usize, name: &str, args: &mut [Expr], res: &mut Res, ty: &mut Ty) -> Option<usize> {
         let dict = self.g.at(n).dict;
         let mut result = None;
+        if matches!((dict, name), (false, "has" | "find" | "erase" | "sort")) {
+            self.g.at(n).compares = true;
+        }
         let mapped = match (dict, name) {
             (false, "size" | "is_empty") | (false, "has" | "find" | "sort" | "reverse") => {
                 for a in args.iter_mut() {
@@ -568,7 +855,7 @@ impl Walk<'_> {
                 self.g.at(n).resizes = true;
                 if let Some((value, index)) = args.split_last_mut() {
                     index.iter_mut().for_each(|a| self.escape(a, "is used as an index"));
-                    self.element(n, value);
+                    self.element(n, None, value);
                 }
                 true
             }
@@ -588,6 +875,7 @@ impl Walk<'_> {
                 true
             }
             (_, "duplicate") => {
+                self.g.at(n).collection_use |= dict;
                 if args.first().is_some_and(|a| !matches!(a.kind, ExprKind::Bool(false))) {
                     self.g.reject(n, "is deep duplicated");
                 }
@@ -598,6 +886,9 @@ impl Walk<'_> {
                 self.g.at(n).collection_use = true;
                 if matches!(name, "keys" | "values") {
                     self.g.at(n).iterated = true;
+                }
+                if name == "values" && self.g.at(n).nested() {
+                    self.g.reject(n, "lists the collections it holds");
                 }
                 true
             }
@@ -612,14 +903,13 @@ impl Walk<'_> {
                 true
             }
             (true, "has") => {
-                self.g.at(n).collection_use = true;
-                args.iter_mut().for_each(|a| self.access(n, a));
+                args.iter_mut().for_each(|a| self.test(n, a));
                 true
             }
             (true, "get") => {
                 if let Some((key, default)) = args.split_first_mut() {
                     self.access(n, key);
-                    default.iter_mut().for_each(|a| self.element(n, a));
+                    self.default(n, literal_key(key), default.first_mut());
                 }
                 true
             }
@@ -632,9 +922,19 @@ impl Walk<'_> {
         }
         if matches!(name, "pop_back" | "pop_front") {
             self.retype(n, None, ty);
+            result = self.g.child(n, None);
         }
         if name == "get" {
-            self.retype(n, args.first().and_then(literal_key).as_deref(), ty);
+            let key = args.first().and_then(literal_key);
+            self.retype(n, key.as_deref(), ty);
+            result = self.g.child(n, key.as_deref());
+        }
+        if ty.is_dynamic() && (self.decided.is_none() || self.decision(n).is_some()) {
+            match name {
+                "size" | "find" => *ty = Ty::Int,
+                "is_empty" | "has" => *ty = Ty::Bool,
+                _ => {}
+            }
         }
         if let Some(t) = self.decision(n) {
             let template = match (&t, name) {
@@ -666,6 +966,25 @@ impl Walk<'_> {
         result
     }
 
+    /// The value `get` returns when `key` is missing.
+    fn default(&mut self, n: usize, key: Option<String>, default: Option<&mut Expr>) {
+        let ty = match default {
+            Some(e) => {
+                let null = matches!(e.kind, ExprKind::Null);
+                let before = self.g.at(n).fields.clone();
+                self.element(n, key.as_deref(), e);
+                // A default says nothing about the values that are present.
+                self.g.at(n).fields = before;
+                if null { Ty::Null } else { e.ty.clone() }
+            }
+            None => Ty::Null,
+        };
+        if let Some(key) = key {
+            let e = self.g.at(n).defaults.entry(key).or_insert_with(|| ty.clone());
+            *e = self.syms.join(e, &ty);
+        }
+    }
+
     fn block(&mut self, b: &mut Block) {
         self.scopes.push(HashMap::new());
         for s in b {
@@ -675,15 +994,22 @@ impl Walk<'_> {
     }
 
     fn declare_local(&mut self, l: &mut Local) -> Option<usize> {
-        let ty = l.ty.clone();
-        let slot = self.slot(Key::Local(self.class, l.pos.line, l.pos.col), &ty, &l.name, l.pos);
+        let slot = if is_coll(&l.ty) {
+            self.slot(Key::Local(self.class, l.pos.line, l.pos.col), &l.ty.clone(), &l.name, l.pos)
+        } else {
+            None
+        };
         if let Some(n) = slot {
-            if let Some(t) = self.decision(n) {
-                l.ty = t;
-            }
-            self.scopes.last_mut().expect("scope").insert(l.name.clone(), (n, ty));
+            self.bind(l, n);
         }
         slot
+    }
+
+    fn bind(&mut self, l: &mut Local, n: usize) {
+        if let Some(t) = self.decision(n) {
+            l.ty = t;
+        }
+        self.scopes.last_mut().expect("scope").insert(l.name.clone(), n);
     }
 
     fn stmt(&mut self, s: &mut Stmt) {
@@ -694,7 +1020,14 @@ impl Walk<'_> {
             StmtKind::Var(l, v, _) => {
                 let slot = self.declare_local(l);
                 if let Some(v) = v {
-                    self.store(slot, v, "is stored in a dynamic variable");
+                    let untyped = slot.is_none() && l.ty.is_dynamic() && !matches!(l.annot, Some(TypeRef::Named(..)));
+                    if untyped && let Some(from) = self.flow(v) {
+                        let n = self.adopt(Key::Local(self.class, l.pos.line, l.pos.col), &l.name, l.pos, from);
+                        self.g.union(self.syms, n, from);
+                        self.bind(l, n);
+                    } else if !untyped {
+                        self.store(slot, v, "is stored in a dynamic variable");
+                    }
                 }
             }
             StmtKind::Assign(target, op, value) => {
@@ -708,7 +1041,7 @@ impl Walk<'_> {
                     return;
                 }
                 if let ExprKind::Attr(base, name) = &mut target.kind
-                    && matches!(target.res, Res::Template(_))
+                    && matches!(target.res, Res::None | Res::Template(_))
                 {
                     let name = name.clone();
                     if let Some(n) = self.flow(base) {
@@ -716,6 +1049,9 @@ impl Walk<'_> {
                         self.g.at(n).mutated = true;
                         self.write(n, Some(name.clone()), op, value);
                         self.retype(n, Some(&name), &mut target.ty);
+                        if matches!(self.decision(n), Some(Ty::Map(..))) {
+                            target.res = Res::Template(format!("{{recv}}[{}]", crate::syntax::strings::encode(&name)));
+                        }
                         return;
                     }
                 }
@@ -744,10 +1080,18 @@ impl Walk<'_> {
             }
             StmtKind::For(l, iter, b) => {
                 let mark = self.loop_vars.len();
+                let mut scope = HashMap::new();
                 if let Some(n) = self.flow(iter) {
                     self.g.at(n).iterated = true;
                     self.g.at(n).collection_use = true;
-                    if l.annot.is_none() {
+                    let child = if self.g.at(n).dict { None } else { self.g.child(n, None) };
+                    if let Some(c) = child {
+                        scope.insert(l.name.clone(), c);
+                        if self.decision(n).is_some() {
+                            l.ty = self.read_ty(n, None);
+                            self.loop_vars.push((l.name.clone(), l.ty.clone()));
+                        }
+                    } else if l.annot.is_none() {
                         let ty = match self.decision(n) {
                             Some(Ty::List(e) | Ty::Slice(e)) => Some(*e),
                             Some(Ty::Map(k, _)) => Some(*k),
@@ -767,7 +1111,7 @@ impl Walk<'_> {
                         }
                     }
                 }
-                self.scopes.push(HashMap::new());
+                self.scopes.push(scope);
                 self.block(b);
                 self.scopes.pop();
                 self.loop_vars.truncate(mark);
@@ -790,19 +1134,22 @@ impl Walk<'_> {
     }
 
     fn write(&mut self, n: usize, key: Option<String>, op: &str, value: &mut Expr) {
-        if let Some(inner) = self.flow(value) {
-            self.g.reject(inner, "is stored inside another collection");
+        if op == "=" {
+            self.element(n, key.as_deref(), value);
+            return;
         }
-        let mut t = value.ty.clone();
-        if op != "=" {
-            let current = self.read_ty(n, key.as_deref());
-            t = binary_ty(self.syms, &current, op.trim_end_matches('='), &t);
+        if let Some(c) = self.g.child(n, key.as_deref()) {
+            self.g.reject(c, "is modified with a compound operator");
         }
+        self.escape(value, "is used with a compound operator");
+        let current = self.read_ty(n, key.as_deref());
+        let t = binary_ty(self.syms, &current, op.trim_end_matches('='), &value.ty);
         let f = self.g.at(n);
         f.elem = self.syms.join(&f.elem, &t);
         if let Some(key) = key {
-            let e = f.fields.entry(key).or_default();
+            let e = f.fields.entry(key.clone()).or_default();
             *e = self.syms.join(e, &t);
+            f.compound.insert(key);
         }
     }
 
@@ -839,8 +1186,7 @@ impl Walk<'_> {
                         for (p, param) in f.params.iter_mut().enumerate() {
                             let slot = self.param_slot(i, &f.name, p);
                             if let Some(n) = slot {
-                                let ty = param.local.ty.clone();
-                                self.scopes[0].insert(param.local.name.clone(), (n, ty));
+                                self.scopes[0].insert(param.local.name.clone(), n);
                                 if let Some(t) = self.decision(n) {
                                     param.local.ty = t;
                                 }
@@ -866,84 +1212,125 @@ fn identifier(s: &str) -> bool {
     !s.is_empty() && !s.starts_with(|c: char| c.is_ascii_digit()) && s.chars().all(|c| c.is_alphanumeric() || c == '_')
 }
 
-/// The C# type of one group, or why it stays a Godot collection.
-fn decide(f: &Facts, records: &mut Vec<Record>, taken: &mut BTreeSet<String>) -> Result<Ty, String> {
-    let name = |f: &Facts| {
-        let var = f.origin.as_ref().map(|o| o.2.trim_start_matches('_')).unwrap_or("data");
-        let mut name = pascal(var);
-        if taken.contains(&name) {
+/// Why a group must stay a Godot collection, judging by its own use.
+fn obstacle(f: &Facts) -> Option<String> {
+    if let Some(why) = f.rejected.as_ref().or(f.conflict.as_ref()) {
+        return Some(why.clone());
+    }
+    let (key, elem) = (f.key_ty(), f.elem_ty());
+    let why = if matches!(elem, Ty::Packed(_)) && f.element_called {
+        "holds packed arrays that are changed in place"
+    } else if f.nested() && f.compares {
+        "compares the collections it holds"
+    } else if f.is_record() {
+        let odd = f.dict && f.keys().into_iter().any(|k| {
+            let optional = !f.shapes.iter().all(|s| s.contains(k));
+            optional && !f.inners.contains_key(k) && !optional_field(f, k)
+        });
+        if !odd {
+            return None;
+        }
+        "reads missing keys in a way a record cannot tell from present ones"
+    } else if f.dict && f.iterated && f.erases {
+        "is iterated and erased from, so insertion order matters"
+    } else if f.dict && (is_coll(&key) || key.is_dynamic()) {
+        "has mixed or unknown key or value types"
+    } else if f.nested() {
+        if !f.mixed() {
+            return None;
+        }
+        "holds collections and other values"
+    } else if f.dict && (elem.is_dynamic() || elem == Ty::Null) {
+        "has mixed or unknown key or value types"
+    } else if elem == Ty::Variant {
+        "has mixed element types"
+    } else if elem == Ty::Unknown || elem == Ty::Null {
+        "has an unknown element type"
+    } else {
+        return None;
+    };
+    Some(why.into())
+}
+
+/// Whether `null` can stand for a missing `k` in every use of it.
+fn optional_field(f: &Facts, k: &str) -> bool {
+    let ty = f.fields.get(k).cloned().unwrap_or(Ty::Variant);
+    // A stored `null` would look like a missing key.
+    let nullable = matches!(ty, Ty::Engine(_) | Ty::Script(_) | Ty::Variant | Ty::Unknown | Ty::Null);
+    let default = match f.defaults.get(k) {
+        None => true,
+        Some(Ty::Null) => matches!(ty, Ty::Engine(_) | Ty::Script(_)),
+        Some(d) => !nullable && *d == ty,
+    };
+    default && !f.compound.contains(k) && !(nullable && f.tested.contains(k)) && !matches!(ty, Ty::Unknown | Ty::Null)
+}
+
+/// Builds the C# types of the groups that can be lowered.
+struct Types<'a> {
+    g: &'a Graph,
+    decided: HashMap<usize, Ty>,
+    records: Vec<Record>,
+    taken: &'a mut BTreeSet<String>,
+}
+
+impl Types<'_> {
+    fn of(&mut self, n: usize, hint: &str) -> Ty {
+        let n = self.g.find(n);
+        if let Some(t) = self.decided.get(&n) {
+            return t.clone();
+        }
+        let f = &self.g.facts[n];
+        if f.rejected.is_some() {
+            return f.kept.clone();
+        }
+        let hint = f.origin.as_ref().map(|o| o.2.trim_start_matches('_')).filter(|n| !n.is_empty()).unwrap_or(hint);
+        let t = if f.is_record() {
+            self.record(f, hint)
+        } else {
+            let elem = match f.inner {
+                Some(c) => self.of(c, &format!("{}_item", hint.trim_end_matches('s'))),
+                None => f.elem_ty(),
+            };
+            match f.dict {
+                true => Ty::Map(Box::new(f.key_ty()), Box::new(elem)),
+                false if f.resizes => Ty::List(Box::new(elem)),
+                false => Ty::Slice(Box::new(elem)),
+            }
+        };
+        self.decided.insert(n, t.clone());
+        t
+    }
+
+    fn record(&mut self, f: &Facts, hint: &str) -> Ty {
+        let mut keys: Vec<&String> = f.keys().into_iter().collect();
+        if !f.dict {
+            keys.sort_by_key(|k| k.parse::<usize>().unwrap_or(0));
+        }
+        let mut fields: Vec<Field> = Vec::new();
+        for k in keys {
+            let ty = match f.inners.get(k) {
+                Some(_) if f.fields.get(k).is_some_and(|t| *t != Ty::Null) => Ty::Variant,
+                Some(c) => self.of(*c, k),
+                None => match f.fields.get(k) {
+                    Some(t) if !matches!(t, Ty::Unknown | Ty::Null) => t.clone(),
+                    _ => Ty::Variant,
+                },
+            };
+            let name = if f.dict { pascal(k) } else { format!("Item{k}") };
+            fields.push(Field { key: k.clone(), name, ty, optional: !f.shapes.iter().all(|s| s.contains(k)) });
+        }
+        // Optional parameters of a record struct come last.
+        fields.sort_by_key(|x| x.optional);
+        let mut name = pascal(if hint.is_empty() { "data" } else { hint });
+        if self.taken.contains(&name) {
             name.push_str("Data");
         }
-        naming::unique(&name, |n| taken.contains(n))
-    };
-    if let Some(why) = &f.rejected {
-        return Err(why.clone());
+        let name = naming::unique(&name, |n| self.taken.contains(n));
+        self.taken.insert(name.clone());
+        let is_struct = f.dict && !f.mutated && fields.iter().all(|x| is_value(&x.ty));
+        self.records.push(Record { name, is_struct, fields });
+        Ty::Record(self.records.len() - 1)
     }
-    let (key_ty, elem_ty) = (f.key_ty(), f.elem_ty());
-    let nested = |t: &Ty| is_coll(t);
-    if matches!(elem_ty, Ty::Packed(_)) && f.element_called {
-        return Err("holds packed arrays that are changed in place".into());
-    }
-    if nested(&elem_ty) {
-        return Err("holds other collections".into());
-    }
-    if f.dict {
-        let record = f.shapes.len() == 1
-            && f.declared.is_none()
-            && !f.computed
-            && !f.collection_use
-            && !f.iterated
-            && !f.erases
-            && !f.empty
-            && f.shapes.iter().flatten().all(|k| identifier(k))
-            && f.used_keys.iter().all(|k| f.shapes.iter().any(|s| s.contains(k)));
-        if record {
-            let keys = f.shapes.iter().next().expect("one shape");
-            let fields: Vec<(String, String, Ty)> = keys
-                .iter()
-                .map(|k| {
-                    let t = f.fields.get(k).cloned().unwrap_or(Ty::Variant);
-                    let t = if matches!(t, Ty::Unknown | Ty::Null) || nested(&t) { Ty::Variant } else { t };
-                    (k.clone(), pascal(k), t)
-                })
-                .collect();
-            let name = name(f);
-            taken.insert(name.clone());
-            let is_struct = !f.mutated && fields.iter().all(|x| is_value(&x.2));
-            records.push(Record { name, is_struct, fields });
-            return Ok(Ty::Record(records.len() - 1));
-        }
-        if f.iterated && f.erases {
-            return Err("is iterated and erased from, so insertion order matters".into());
-        }
-        if key_ty.is_dynamic() || elem_ty.is_dynamic() || elem_ty == Ty::Null {
-            return Err("has mixed or unknown key or value types".into());
-        }
-        return Ok(Ty::Map(Box::new(key_ty), Box::new(elem_ty)));
-    }
-    if elem_ty == Ty::Variant {
-        let fixed = f.shapes.len() == 1 && !f.resizes && !f.computed && !f.iterated && !f.collection_use;
-        let len = f.shapes.iter().next().map_or(0, Vec::len);
-        if fixed && len > 0 && f.used_keys.iter().all(|k| k.parse::<usize>().is_ok_and(|i| i < len)) {
-            let fields = (0..len)
-                .map(|i| {
-                    let t = f.fields.get(&i.to_string()).cloned().unwrap_or(Ty::Variant);
-                    let t = if matches!(t, Ty::Unknown | Ty::Null) || nested(&t) { Ty::Variant } else { t };
-                    (i.to_string(), format!("Item{i}"), t)
-                })
-                .collect();
-            let name = name(f);
-            taken.insert(name.clone());
-            records.push(Record { name, is_struct: false, fields });
-            return Ok(Ty::Record(records.len() - 1));
-        }
-        return Err("has mixed element types".into());
-    }
-    if elem_ty == Ty::Unknown || elem_ty == Ty::Null {
-        return Err("has an unknown element type".into());
-    }
-    let elem = Box::new(elem_ty);
-    Ok(if f.resizes { Ty::List(elem) } else { Ty::Slice(elem) })
 }
 
 /// Rewrites declaration and expression types of every collection that can be lowered.
@@ -967,28 +1354,38 @@ pub fn lower(asts: &mut [Class], syms: &mut Symbols, paths: &[String], diags: &m
     };
     // Element types feed expressions which feed element types. Collecting works on a copy.
     let mut scratch = asts.to_vec();
-    for _ in 0..3 {
+    for round in 0.. {
+        walk.g.merged = false;
+        walk.g.facts.iter_mut().for_each(Facts::forget_uses);
         walk.run(&mut scratch);
-    }
-    let mut records = Vec::new();
-    let mut decided = HashMap::new();
-    for n in 0..walk.g.parent.len() {
-        if walk.g.find(n) != n {
-            continue;
+        if round >= 2 {
+            walk.g.unify_elements(walk.syms);
+            // Uses are complete once no more groups are linked.
+            if !walk.g.merged {
+                break;
+            }
         }
+    }
+    let roots: Vec<usize> = (0..walk.g.parent.len()).filter(|n| walk.g.find(*n) == *n).collect();
+    for &n in &roots {
+        if let Some(why) = obstacle(&walk.g.facts[n]) {
+            walk.g.facts[n].rejected = Some(why);
+        } else if walk.g.is_recursive(n) {
+            walk.g.reject(n, "contains itself");
+        }
+    }
+    walk.g.propagate();
+    let mut types = Types { g: &walk.g, decided: HashMap::new(), records: Vec::new(), taken: &mut taken };
+    for &n in &roots {
         let facts = &walk.g.facts[n];
-        match decide(facts, &mut records, &mut taken) {
-            Ok(t) => {
-                decided.insert(n, t);
-            }
-            Err(why) => {
-                if let Some((class, pos, var)) = &facts.origin {
-                    let path = &paths[walk.syms.classes[*class].file];
-                    diags.warn(path, *pos, "GD2CS005", format!("`{var}` stays a Godot collection: it {why}"));
-                }
-            }
+        if facts.rejected.is_none() {
+            types.of(n, "");
+        } else if let (Some((class, pos, var)), Some(why)) = (&facts.origin, &facts.rejected) {
+            let path = &paths[walk.syms.classes[*class].file];
+            diags.warn(path, *pos, "GD2CS005", format!("`{var}` stays a Godot collection: it {why}"));
         }
     }
+    let Types { decided, records, .. } = types;
     walk.decided = Some(&decided);
     walk.records = &records;
     walk.run(asts);
@@ -1005,7 +1402,7 @@ pub fn lower(asts: &mut [Class], syms: &mut Symbols, paths: &[String], diags: &m
                     s.params[*i].ty = t.clone();
                 }
             }
-            Key::Local(..) => {}
+            Key::Local(..) | Key::Cast(..) => {}
         }
     }
     records

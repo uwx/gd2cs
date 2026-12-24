@@ -301,6 +301,7 @@ impl Emitter<'_> {
                     let i = self.value(idx, &Ty::Int);
                     format!("{recv}[{i}]")
                 }
+                ExprKind::Index(base, _) | ExprKind::Attr(base, _) if let Ty::Record(r) = base.ty => self.record_target(base, r, &target),
                 _ => self.expr(&target),
             };
             let line = match bin {

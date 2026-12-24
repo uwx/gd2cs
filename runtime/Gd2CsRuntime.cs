@@ -9,6 +9,30 @@ internal static class Rt
     /// <summary>ToSignal for static functions.</summary>
     public static readonly GodotObject Waiter = new();
 
+    static readonly System.Collections.Concurrent.ConcurrentDictionary<string, Variant> KeyCache = new();
+    static readonly System.Collections.Concurrent.ConcurrentDictionary<string, StringName> NameCache = new();
+
+    /// <summary>
+    /// A string as a dictionary key. Creating a native string costs more than the lookup it is
+    /// for, so they are kept. The limit is for keys computed at run time.
+    /// </summary>
+    static Variant Key(string key)
+    {
+        if (key == null) return default(Variant);
+        if (KeyCache.TryGetValue(key, out var cached)) return cached;
+        Variant created = key;
+        if (KeyCache.Count < 4096) KeyCache.TryAdd(key, created);
+        return created;
+    }
+
+    static StringName Name(string name)
+    {
+        if (NameCache.TryGetValue(name, out var cached)) return cached;
+        StringName created = name;
+        if (NameCache.Count < 4096) NameCache.TryAdd(name, created);
+        return created;
+    }
+
     public static bool Truthy(Variant v) => v.VariantType switch
     {
         Variant.Type.Nil => false,
@@ -308,8 +332,8 @@ internal static class Rt
     {
         switch (v.VariantType)
         {
-            case Variant.Type.Object: return v.AsGodotObject().Get(name);
-            case Variant.Type.Dictionary: return v.AsGodotDictionary()[name];
+            case Variant.Type.Object: return v.AsGodotObject().Get(Name(name));
+            case Variant.Type.Dictionary: return v.AsGodotDictionary()[Key(name)];
             case Variant.Type.Vector2:
                 var a = v.AsVector2();
                 return name == "x" ? a.X : a.Y;
@@ -325,8 +349,8 @@ internal static class Rt
     {
         switch (target.VariantType)
         {
-            case Variant.Type.Object: target.AsGodotObject().Set(name, value); return target;
-            case Variant.Type.Dictionary: target.AsGodotDictionary()[name] = value; return target;
+            case Variant.Type.Object: target.AsGodotObject().Set(Name(name), value); return target;
+            case Variant.Type.Dictionary: target.AsGodotDictionary()[Key(name)] = value; return target;
             case Variant.Type.Vector2:
                 var a = target.AsVector2();
                 if (name == "x") a.X = (float)value; else a.Y = (float)value;
@@ -378,7 +402,7 @@ internal static class Rt
         switch (target.VariantType)
         {
             case Variant.Type.Object:
-                return target.AsGodotObject().Call(method, args);
+                return target.AsGodotObject().Call(Name(method), args);
             case Variant.Type.Callable when method == "call":
                 return target.AsCallable().Call(args);
             case Variant.Type.Array:
@@ -537,6 +561,9 @@ internal static class Rt
         }
     }
 
+    /// <summary>Godot decodes bytes up to the first NUL; GodotSharp keeps what follows.</summary>
+    public static string UntilNul(string s) => s.IndexOf('\0') is var end and >= 0 ? s[..end] : s;
+
     public static IEnumerable<string> Chars(string s) => s.EnumerateRunes().Select(r => r.ToString());
 
     public static SignalAwaiter Await(GodotObject self, Variant v)
@@ -585,6 +612,9 @@ internal static class Rt
         a.RemoveAt(i);
         return v;
     }
+
+    public static Variant DictGet(Godot.Collections.Dictionary d, string key, Variant fallback = default) =>
+        d.TryGetValue(Key(key), out var v) ? v : fallback;
 
     public static Variant DictGet(Godot.Collections.Dictionary d, Variant key, Variant fallback = default) =>
         d.TryGetValue(key, out var v) ? v : fallback;
